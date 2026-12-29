@@ -25,7 +25,7 @@ import sys
 import threading
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 TOOLS = ROOT / "tools"
 if str(TOOLS) not in sys.path:           # autozoom 与 render 同目录，直接复用其算法
     sys.path.insert(0, str(TOOLS))
@@ -69,6 +69,17 @@ AUDIO_DEFAULTS = {
     "mic": {"volume": 1.0, "muted": False, "denoise": True, "offsetMs": 0,
             "rnnoiseModel": ""},
 }
+
+
+def _motion_blur(v) -> tuple[bool, float]:
+    """settings.motionBlur 两种写法都认：P3 占位的布尔、P5 的 {enabled,strength}。"""
+    if isinstance(v, dict):
+        try:
+            s = float(v.get("strength", 0.5))
+        except (TypeError, ValueError):
+            s = 0.5
+        return bool(v.get("enabled", False)), round(_clamp(s, 0.0, 1.0), 2)
+    return bool(v), 0.5
 
 
 def _audio_ui(src: dict | None) -> dict:
@@ -200,12 +211,15 @@ class Doc:
     def ui_settings(self) -> dict:
         s = self.pj.get("settings", {})
         bg = s.get("background", {}) or {}
+        mb_on, mb_strength = _motion_blur(s.get("motionBlur"))
         return {
             "padding": int(s.get("padding", 96)),
             "radius": int(s.get("radius", 24)),
             "bgFrom": _hex(bg.get("from"), "#1a1a2e"),
             "bgTo": _hex(bg.get("to"), "#0f3460"),
             "canvas": str(s.get("canvas") or ""),
+            "motionBlur": mb_on,
+            "blurStrength": mb_strength,
             "audio": _audio_ui(s.get("audio")),
         }
 
@@ -255,6 +269,9 @@ class Doc:
             "bgFrom": _hex(patch.get("bgFrom"), cur["bgFrom"]),
             "bgTo": _hex(patch.get("bgTo"), cur["bgTo"]),
             "canvas": str(patch.get("canvas", cur["canvas"]) or ""),
+            "motionBlur": bool(patch.get("motionBlur", cur["motionBlur"])),
+            "blurStrength": round(_clamp(float(patch.get("blurStrength",
+                                                        cur["blurStrength"])), 0.0, 1.0), 2),
             "audio": audio_new,
         }
         if new == cur:
@@ -270,6 +287,9 @@ class Doc:
             s["canvas"] = new["canvas"]
         else:
             s.pop("canvas", None)
+        # motionBlur 落盘成对象：布尔形式是 P3 的占位，读的时候两种都认
+        s["motionBlur"] = {"enabled": new["motionBlur"],
+                           "strength": new["blurStrength"]}
         s["audio"] = new["audio"]
         self._persist()
         return True

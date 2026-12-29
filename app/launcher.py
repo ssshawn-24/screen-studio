@@ -4,6 +4,11 @@
 用法：
     python app/launcher.py            # 默认 127.0.0.1:8765
     python app/launcher.py 9000       # 指定端口
+    screen-studio.exe --run tools/xxx.py args...   # 打包后：当一个解释器用
+
+为什么要 `--run`：打包成 exe 之后 `sys.executable` 是 exe 自己，不能拿它去跑
+`tools/render.py`。所以同一个 exe 兼作解释器：`--run <脚本>` 就用 runpy 把那个
+脚本当 `__main__` 执行（脚本目录要自己塞进 sys.path，run_path 不代劳）。
 
 为什么是「本地服务 + 浏览器」而不是原生窗口：这台机器 pip 装不了 PySide6/PyQt
 （PyPI 可达但 pip 卡在沙箱文件操作上），而 tkinter 又没有能流畅播放视频的控件。
@@ -21,6 +26,35 @@ import webbrowser
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def _bundle_bin() -> None:
+    """打包版把 ffmpeg/ffprobe 放在 exe 旁边的 bin/，塞进 PATH 让所有子进程都能用。"""
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else HERE.parent
+    b = base / "bin"
+    if b.is_dir():
+        os.environ["PATH"] = str(b) + os.pathsep + os.environ.get("PATH", "")
+
+
+def _run_script(script: str, args: list[str]) -> int:
+    import runpy
+    p = Path(script).resolve()
+    if not p.is_file():
+        print(f"找不到脚本: {p}", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(p.parent))
+    sys.argv = [str(p)] + list(args)
+    try:
+        runpy.run_path(str(p), run_name="__main__")
+    except SystemExit as e:
+        return int(e.code or 0)
+    return 0
+
+
+_bundle_bin()
+if getattr(sys, "frozen", False) and len(sys.argv) > 2 and sys.argv[1] == "--run":
+    raise SystemExit(_run_script(sys.argv[2], sys.argv[3:]))
+
 sys.path.insert(0, str(HERE))
 
 from server import serve  # noqa: E402

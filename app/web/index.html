@@ -172,6 +172,12 @@
       <option value="1280x720">1280×720（更快）</option>
     </select>
   </div>
+  <div class="row two">
+    <label class="chk"><input id="mblur" type="checkbox">动态模糊</label>
+    <div><label>强度 <span id="mbVal" class="mono"></span></label>
+      <input id="mbStrength" type="range" min="0" max="1" step="0.05" value="0.5"></div>
+  </div>
+  <div class="hint" style="margin-bottom:8px">模糊按视口移动速度自适应，静止画面不糊</div>
 
   <h4>音频</h4>
   <div class="row two">
@@ -343,6 +349,9 @@ function fillSettings() {
   $("bgFrom").value = s.bgFrom;
   $("bgTo").value = s.bgTo;
   $("canvas").value = s.canvas || "";
+  $("mblur").checked = !!s.motionBlur;
+  $("mbStrength").value = s.blurStrength ?? 0.5;
+  $("mbVal").textContent = Math.round(($("mbStrength").value) * 100) + "%";
   const a = s.audio || {};
   $("sysVol").value = (a.system || {}).volume ?? 0.8;
   $("sysMute").checked = !!(a.system || {}).muted;
@@ -632,6 +641,7 @@ function queueSettingsSave() {
   doc.settings = {
     padding: +$("padding").value, radius: +$("radius").value,
     bgFrom: $("bgFrom").value, bgTo: $("bgTo").value, canvas: $("canvas").value,
+    motionBlur: $("mblur").checked, blurStrength: +$("mbStrength").value,
     audio: {
       system: { volume: +$("sysVol").value, muted: $("sysMute").checked },
       mic: {
@@ -649,9 +659,13 @@ function queueSettingsSave() {
     listSig = "";             // 成片过期标记会变
   }, 350);
 }
-["padding", "radius", "bgFrom", "bgTo", "canvas", "sysVol", "micVol", "sysMute",
- "micMute", "micDenoise", "micOffset"].forEach(id => {
+["padding", "radius", "bgFrom", "bgTo", "canvas", "mblur", "mbStrength",
+ "sysVol", "micVol", "sysMute", "micMute", "micDenoise", "micOffset"].forEach(id => {
   $(id).addEventListener("change", queueSettingsSave);
+  $(id).addEventListener("input", () => {
+    if (id === "mbStrength") $("mbVal").textContent =
+      Math.round(+$("mbStrength").value * 100) + "%";
+  });
 });
 
 // ---------------------------------------------------------------- 撤销

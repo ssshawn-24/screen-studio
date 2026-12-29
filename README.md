@@ -6,10 +6,11 @@
 > 自动缩放、平滑光标、背景圆角、动态模糊全部在导出时由渲染器从这两样数据算出来。
 > 编辑只改参数，从不重新解码已有视频，所以反复调整零画质损失。
 
-当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅、P3 编辑器 ✅、P4 音频与 4K ✅**
-—— 录屏同时可采系统声音与麦克风两条独立音轨，导出时按各自锚点对齐、混音、
-降噪；4K 解码 → PIL 合成 → NVENC 硬编全链路可用（4K60 硬编约 0.98× 实时，
-4K 合成约 0.11×，见 §9）。P5 见文末路线图。
+当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅、P3 编辑器 ✅、P4 音频与 4K ✅、P5 GPU 合成 + 动态模糊 + 安装包 ✅**
+—— 录屏同时可采系统声音与麦克风两条独立音轨，导出时按各自锚点对齐、混音、降噪；
+4K 导出走 GPU 管线（cuda 解码 → libplacebo 合成 → NVENC），实测 **0.33× 实时**，
+是 CPU 合成（0.06×）的 **5.9 倍**；动态模糊按视口速度自适应，静止画面逐位相同；
+`tools/build_dist.py` 出一个自带 ffmpeg 的免安装包。数据见 §9。
 
 一键跑通全链路：
 
@@ -39,7 +40,9 @@ python tools/render.py          out.ssproj               # 出片 -> out.ssproj/
 | 音频轨 | 48 kHz / 2ch FLAC，约 0.3 MB / 分钟 / 轨（实测 11 s ≈ 30–37 KB） |
 | 音频对齐误差 | 补静音 +5 ms；掐头 +30 ms（含 AAC 编码器 priming） |
 | 4K60 硬编吞吐 | 58.8 fps ≈ 0.98× 实时（NVENC，600 帧 / 10.21 s，0 丢帧） |
-| 4K 导出合成 | 6.45 fps ≈ 0.11× 实时（PIL CPU 合成，见 §9） |
+| 4K 导出合成（CPU/PIL） | 300 ms/帧 ≈ 0.06× 实时（见 §9.4） |
+| 4K 导出合成（GPU） | **50.5 ms/帧 ≈ 0.33× 实时（5.9× 于 CPU）** |
+| 动态模糊开销 | +6.0 ms/帧（1080p，+12.7%），静止画面 0 开销 |
 
 跑一遍自己看：
 
@@ -67,12 +70,15 @@ tools/
   ssr_capture.py             Python 参考实现（与 Rust 版字节级兼容）
   verify_proj.py             产物校验器，等价于 --inspect
   autozoom.py                自动缩放：事件流 -> 平滑 viewport 轨迹（含 --selftest）
-  render.py                  合成渲染：背景/圆角/阴影/缩放/光标 -> NVENC 成片
+  render.py                  合成渲染：背景/圆角/阴影/缩放/光标/动态模糊 -> NVENC 成片
+  gpu_render.py              4K 的 GPU 合成管线：cuda 解码 + libplacebo 逐帧变换 + NVENC
   audio.py                   音频：设备枚举 / 采集命令 / 锚点对齐 / 降噪混音滤镜
   cursorfx.py                按事件轨迹重绘矢量光标 + 点击脉冲
+  build_dist.py              打包：PyInstaller one-folder + 内置 ffmpeg + zip + 自检
   make_synthetic_events.py   合成 golden 轨迹（autozoom 的测试输入）
   move_cursor_probe.py       光标轨迹探针（本机输入注入被禁时用不上）
 fixtures/    录制样本 + golden 轨迹 + 渲染结果
+dist/        打包产物（不入库）
 ```
 
 **为什么渲染不用 Skia**：本机网络只通 GitHub，crates.io 到不了，`skia-safe` 连
@@ -188,6 +194,14 @@ python tools/ssr_capture.py -o out.ssproj -d 0 -t 10 --audio mic --mic-device "�
 python tools/render.py out.ssproj --canvas 3840x2160
 python tools/render.py out.ssproj --canvas 3840x2160 --padding 0   # 满屏 4K
 
+# 管线选择：auto（默认，>4MP 且本机支持时走 GPU）/ cpu / gpu
+python tools/render.py out.ssproj --canvas 3840x2160 --pipeline gpu
+python tools/render.py fixtures/p0-demo.ssproj --pipeline cpu      # 逐位对比用
+
+# 打包成可分发目录 + zip（含 ffmpeg/ffprobe，约 490 MB 目录 / zip 更小）
+python tools/build_dist.py
+python tools/build_dist.py --no-ffmpeg --no-zip                    # 瘦包，要求目标机有 ffmpeg
+
 # Rust 版（需要 MSVC 链接器）
 cargo build --release
 target/release/ssr-record.exe --out out.ssproj --display 0 --seconds 60
@@ -216,7 +230,7 @@ tkinter 又没有能流畅播放视频的控件。浏览器原生 `<video>` 是�
 | 左侧 | 项目列表，显示时长/帧数/编码器，成片过期会标「待重出」 |
 | 画面 | 原始画面 + 可拖拽焦点框：拖框内移动视口，拖四角改倍率，双击新建缩放段 |
 | 时间轴 | 毫秒级 scrub、缩放段条（点击跳转并选中）、刻度随时间长度自动选步长 |
-| 右栏 | padding / radius / 背景色 / 输出画布，**改完立即写回 `project.json`** |
+| 右栏 | padding / radius / 背景色 / 输出画布 / **动态模糊开关与强度**，**改完立即写回 `project.json`** |
 | 顶栏 | 撤销 / 重做（`Ctrl+Z` / `Ctrl+Shift+Z`），录制与任务进度 |
 
 快捷键：`空格` 播放暂停、`←/→` 逐帧（`Shift` 十帧）、`Delete` 删除当前段。
@@ -366,12 +380,28 @@ dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同�
 - **音频对齐精度受首包报告粒度限制**：`-progress` 20 ms 一报，加上声卡 ADC 缓冲，
   锚点误差在 ±30 ms 量级；口型严格同步需要 `offsetMs` 手动微调。
 - **RNNoise 不随包分发**：`arnndn` 需要用户自备 `.rnnn` 模型；缺省走内置 `afftdn`。
-- **4K 合成只有 0.11× 实时**：解码、PIL resize、raw 缓冲拷贝都随像素数线性增长
-  （详见 §9）。4K60 硬编本身达标（0.98×），但端到端导出远达不到 0.8×，
-  除非换 GPU 合成管线。
+- **GPU 管线的背景是纯色，没有渐变与阴影，也不画点击脉冲**（`--pipeline gpu`）：
+  libplacebo 只能填一个 `fillcolor`，渐变背景和 4K 高斯阴影要么再做一次 4K 合成
+  （实测 +60~85 ms，性能全赔进去），要么就丢掉。所以 `auto` 只在画布 >4 MP
+  （4K，CPU 路径本来已慢到 0.06×）时自动选 GPU，1080p 仍走 CPU 的全保真路径。
+  内容区与 CPU 路径逐像素接近（同尺寸裁剪后 PSNR 37 dB，差值均值 1.8/255），
+  差别集中在光标边缘与背景。
+- **动态模糊只在 CPU 路径实现**：GPU 上没有便宜的等价物（`tmix` 是按帧混合，
+  会给出双影而不是方向模糊）。4K + 动态模糊请用 `--pipeline cpu`，其余情况
+  1080p 的 CPU 路径 + 模糊只多 6 ms/帧。
+- **4K CPU 合成只有 0.06× 实时**：解码、PIL resize、raw 缓冲拷贝都随像素数线性增长
+  （详见 §9.4）。4K60 硬编本身达标（0.98×）。GPU 管线把它提到 0.33×，
+  仍未达到 0.8×：单块 90 帧的稳态是 ~32 ms/帧，其余时间花在每块一个
+  ffmpeg 进程的启动上（cuda context + Vulkan 设备 + NVENC 初始化，约 1.4 s/块）。
+  要再快只能换「零拷贝 + 单进程内的时间轴分段」，那是另一套架构。
 - **4K 下 `--jobs` 自动降级单进程**：每路 4K 要 ~300 MB（raw 管道 + PIL 缓冲），
-  本机 7.4 GB 内存上 2 路并发直接 `Cannot allocate memory`。
-- 未做：HDR、窗口级录制、GPU 纹理零拷贝（P1 之后）。
+  本机 7.4 GB 内存上 2 路并发直接 `Cannot allocate memory`。GPU 管线自带分块，
+  不需要 `--jobs`。
+- **安装包未签名**：`dist/screen-studio.zip` 解压即可运行，但首次双击 exe 会被
+  SmartScreen 拦一次（「更多信息 → 仍要运行」）。签名要证书，不在本工程范围内。
+  包体大是因为内置了完整 ffmpeg/ffprobe（各 ~213 MB，含全部硬件编码器）；
+  不想要就用 `build_dist.py --no-ffmpeg`，要求目标机 PATH 里有 ffmpeg。
+- 未做：HDR、窗口级录制、GPU 纹理零拷贝、GPU 侧动态模糊。
 
 ---
 
@@ -383,8 +413,9 @@ dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同�
 | **P1** ✅ | 合成渲染：渐变背景 / 抗锯齿圆角 / 高斯阴影 / 缩放采样 + NVENC 导出 | 像素级校验通过（圆角外露背景、阴影压暗、视口不越界） |
 | **P2** ✅ | autozoom：兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧；`--selftest` 断言零过冲 | 合成场景 3 段、scale 顶到 2.00、无越界 |
 | **P3** ✅ | 编辑器：本地服务 + 单文件 Web UI（录制 / scrub / 拖焦点框 / undo-redo / 参数落盘 / 出片） | 焦点框可拖、参数刷新不丢、撤销可逆 |
-| **P4** ✅ | 音频双轨（采集 / 对齐 / 混音 / 降噪）+ 4K 硬编导出 | 4K60 硬编 0.98× 实时 ✅；4K 端到端合成 0.11×（未达 0.8×，需 GPU 合成，见下） |
-| P5 | 动态模糊、矢量光标重绘、背景库、崩溃恢复、GPU 预览、签名安装包 | 可发给 10 个用户 |
+| **P4** ✅ | 音频双轨（采集 / 对齐 / 混音 / 降噪）+ 4K 硬编导出 | 4K60 硬编 0.98× 实时 ✅；4K 端到端合成 0.11×（未达 0.8×，需 GPU 合成） |
+| **P5** ✅ | GPU 合成管线（4K）、动态模糊、免安装分发包 | 4K 合成 0.06× → **0.33×（5.9×）** ✅；模糊静止帧逐位相同 ✅；打包版自检通过 ✅ |
+| P6 | 实时合成预览（GPU 预览）、背景库、崩溃恢复、签名 | 可发给 10 个用户 |
 
 ### 渲染性能实测（1920×1080 输出，1579×888 内容区）
 
@@ -461,6 +492,56 @@ dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同�
    自动降级单进程，不再尝试分段。
 4. 4K 采集本身无法在本机验证（显示器只有 1080p）；4K 解码/合成/编码链路用
    合成 4K 源验证通过，代码不依赖录制分辨率。
+
+### P5：GPU 管线与动态模糊实测
+
+同一份 4K 项目（`testsrc2` 源 3840×2160、599 帧、画布 3840×2160、内容 3499×1968），
+CPU 与 GPU 两条路径对跑（每组连跑取最好值；本机 GPU/CPU 时钟抖动约 ±20%，
+单次测量不可信，所以 1080p 的模糊对比是交替跑 3 轮取最小）：
+
+| 配置 | 耗时 | ms/帧 | × 实时 | 相对 CPU |
+|---|---|---|---|---|
+| 1080p / CPU（1579×888 内容） | 23.7 s / 623 帧 | 38 | 0.44× | 1.00× |
+| 1080p / CPU + 模糊 1.0（单线程，240 帧） | 12.7 s | 53 | 0.38× | — |
+| 1080p / GPU | 18.6 s / 623 帧 | 30 | 0.56× | 1.3× |
+| **4K / CPU** | 54.0 s / 180 帧 | **300** | **0.06×** | 1.00× |
+| **4K / GPU** | 30.3 s / 599 帧 | **50.5** | **0.33×** | **5.9×** |
+
+动态模糊（交替 A/B，各 3 轮取最小，240 帧、单线程）：无模糊 **47.1 ms/帧**、
+强度 1.0 **53.1 ms/帧**，**+6.0 ms（+12.7%）**。逐帧 PSNR 对比证明它只在视口移动的
+帧上生效：静止段的帧与不开模糊**逐位相同**（PSNR = inf），运动段中位 52 dB、
+最低 28 dB。
+
+GPU 管线为什么是这个数（每块 90 帧一个进程）：
+
+| 环节 | 实测 |
+|---|---|
+| cuda 解码 + `hwdownload`（nv12） | 5.5 ms |
+| 光标 `overlay`（源图空间，动态 xy） | +1.3 ms（**`format=yuv420`；`format=auto` 会 +20 ms**） |
+| libplacebo（逐帧裁剪/缩放/定位/圆角/纯色底） | ~25 ms |
+| NVENC 4K 编码 | 9.5 ms |
+| 每块固定启动开销 | 约 1.4 s（90 帧摊 15 ms/帧） |
+
+四条踩过的坑，别再重复：
+
+1. **逐帧表达式有深度上限**：libplacebo 的 `crop_*/pos_*` 是 T 标记选项，可以按帧求值，
+   但 AVExpr 的 `if()` 嵌套深度上限在 96~127 之间（实测 95 层通过、109 层
+   `Invalid argument`），所以一块最多 90 帧，用 `if(lt(t,(k+0.5)/60),...)` 的链查表。
+2. **表达式里的逗号必须单引号包住**，否则 filtergraph 把它当滤镜分隔符。
+   整张图写进 `.graph` 再 `-filter_complex_script`，比在命令行里叠转义可靠。
+3. **`overlay` 的 `format` 一定要显式写 `yuv420`**：默认 `auto` 会把整帧转成 rgba
+   再覆盖，4K 上从 45 ms 掉到 65 ms。
+4. **`libplacebo` 收不了 CUDA 帧**（CUDA↔Vulkan hwmap 未实现，报 `-40`），
+   所以必须 `hwdownload` 到系统内存再进 Vulkan —— 这 12 MB 的往返就是那 25 ms 的
+   主要来源；`extra_opts` 里换缩放算法 / 关抖动只值 2 ms。
+
+对照实验（说明为什么必须走 libplacebo）：`scale_cuda + NVENC` 的纯 CUDA 底线是
+**15.5 ms/帧（64 fps，1.07× 实时）**，但它给不了圆角、定位和纯色底——圆角在 ffmpeg
+里只有 libplacebo 能画。所以这不是「没优化」，而是「保视觉还是保速度」的取舍：
+4K 默认用 GPU（0.33× 且观感差异已在 §8 列明），要逐位一致就用 `--pipeline cpu`。
+
+`_probe/` 里的原型脚本（`bench_lp*.py`、`gpu_proto*.py`、`gpu_expr_test.py`、
+`gpu_cur_test.py`、`gpu_gap.py`）留作复现，不入库。
 
 ---
 

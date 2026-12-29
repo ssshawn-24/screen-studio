@@ -22,9 +22,17 @@ from editor import Editor
 from jobs import Manager, _list_projects
 
 ROOT = Path(__file__).resolve().parent.parent
-WEB = Path(__file__).resolve().parent / "web"
-if str(ROOT / "tools") not in sys.path:
-    sys.path.insert(0, str(ROOT / "tools"))
+# 打包后 server 是冻结模块，__file__ 落在 _internal 根下，静态页却在 _internal/app/web。
+# 两个候选都试，源码运行与打包运行都不用改代码。
+RES = Path(getattr(sys, "_MEIPASS", ROOT))
+WEB = next((p / "web" for p in (Path(__file__).resolve().parent, RES / "app")
+            if (p / "web").is_dir()), Path(__file__).resolve().parent / "web")
+# 代码/静态资源在 _internal（打包后），录制与成片放 exe 旁边：用户能找到，
+# 也不用往安装目录里写（Program Files 下没有写权限）。
+DATA_ROOT = (Path(sys.executable).resolve().parent
+             if getattr(sys, "frozen", False) else ROOT)
+if str(RES / "tools") not in sys.path:
+    sys.path.insert(0, str(RES / "tools"))
 
 import audio as audio_util  # noqa: E402
 
@@ -48,9 +56,9 @@ def _proj_dir(rel: str) -> Path | None:
     """把 recordings/xxx.ssproj 之类的前端参数解析成一个合法的项目目录。"""
     if not rel or ".." in rel:
         return None
-    p = (ROOT / rel).resolve()
+    p = (DATA_ROOT / rel).resolve()
     try:
-        p.relative_to(ROOT.resolve())
+        p.relative_to(DATA_ROOT.resolve())
     except ValueError:
         return None
     return p if (p / "project.json").is_file() else None
@@ -113,8 +121,8 @@ class Handler(BaseHTTPRequestHandler):
         rel = urllib.parse.unquote(rel)
         if ".." in rel:
             return self._404()
-        path = (ROOT / rel).resolve()
-        if not str(path).startswith(str(ROOT.resolve())) or not path.is_file():
+        path = (DATA_ROOT / rel).resolve()
+        if not str(path).startswith(str(DATA_ROOT.resolve())) or not path.is_file():
             return self._404()
 
         size = path.stat().st_size

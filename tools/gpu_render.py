@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+"""gpu_render —— P5：GPU 合成管线，4K 导出的主力路径。
+
+**为什么要这条管线**：CPU/PIL 路径在 4K 上 232 ms/帧（0.11× 实时），拆解是
+解码 57 + `fromarray` 43 + crop/resize 94 + 合成 30 + `tobytes` 9。每一项都
+随像素数线性增长，靠调参救不回来。GPU 路径把「裁剪 / 缩放 / 圆角 / 定位 /
+纯色底」交给 libplacebo（Vulkan），解码交给 CUDA，编码交给 NVENC，CPU 只做
+逐帧表达式求值，不碰任何像素。
+
+三条实测得到的硬约束（改代码前务必先读）：
+
+1. **必须分块**。libplacebo 的 `crop_*/pos_*` 是 T 标记选项，能按帧求值，
+   于是「逐帧视口」可以写成一条 `if(lt(t,..),a,if(..))` 的表达式。但 AVExpr
+   的嵌套深度上限在 96~127 之间（实测 95 层可以、109 层直接
+   `Invalid argument`），所以一次最多覆盖 90 帧，每块一个 ffmpeg 进程。
+2. **表达式里的逗号必须落在单引号里**。filtergraph 用逗号分隔滤镜，
+   `if(lt(t,x),a,b)` 不引号就是语法错误。整张图写进 `.graph` 再走
+   `-filter_complex_script`，避免命令行转义的层层叠加。
+3. **overlay 的 format 必须显式写 `yuv420`**。默认 `format=auto` 会让它把
+   整帧转成 rgba 再覆盖，4K 上多 20 ms/帧（实测 45 → 65 ms）。
+
+**与 CPU 路径的观感差异（有意为之，README「已知限制」里有说明）**：
+  - 背景是纯色 `settings.background.from`，没有竖直渐变与高斯阴影；
+  - 不画点击脉冲环；
+  - 不做动态模糊（GPU 上没有便宜的等价物，见 README）。
+  viewport 逐帧缩放、圆角、光标矢量重绘、音频混音与 CPU 路径一致。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+import audio
+import cursorfx
+import encoders
+import render as cpu            # 别名：本模块自己也导出了 render()，直接 import render 会被遮住
+
+FPS = cpu.FPS
+CHUNK = 90                 # if 链深度 = CHUNK-1；实测 95 可、109 不可
+GRAPH_EXT = ".graph"
+
+
+# --------------------------------------------------------------------------
+# 能力探测
+# --------------------------------------------------------------------------
+
+
+def probe_support(ffmpeg: str = "ffmpeg") -> tuple[bool, str]:
+    """返回 (能不能跑, 不能跑的原因)。只看两件事：libplacebo 滤镜 + cuda 解码。"""
+    try:
+        f = subprocess.run([ffmpeg, "-hide_banner", "-filters"],
+                           capture_output=True, text=True, errors="replace", timeout=30)
+        filters = f.stdout or ""
+        h = subprocess.run([ffmpeg, "-hide_banner", "-hwaccels"],
+                           capture_output=True, text=True, errors="replace", timeout=30)
+        hw = h.stdout or ""
+    except Exception as e:                       # ffmpeg 不在 PATH 等
+        return False, f"调不到 ffmpeg（{e}）"
+    if "libplacebo" not in filters:
+        return False, "这个 ffmpeg 没编 libplacebo（需要 gyan 的 full build）"
+    if "cuda" not in hw.lower():
+        return False, "这个 ffmpeg 不支持 cuda 硬解"
+    return True, ""
+
+
+# --------------------------------------------------------------------------
+# 逐帧表达式
+# --------------------------------------------------------------------------
+
+
+def chain(vals: list[float], fps: int = FPS) -> str:
+    """把「每帧一个数」压成一条 if 链。
+
+    边界取两帧之间的中点：帧 k 的 t 正好是 k/fps，用中点比较不会在浮点上抖动。
+    链的深度 = len(vals)-1，必须 < 96（见模块开头第 1 条）。
+    """
+    expr = f"{vals[-1]:.4f}"
+    for k in range(len(vals) - 2, -1, -1):
+        expr = f"if(lt(t,{(k + 0.5) / fps:.6f}),{vals[k]:.4f},{expr})"
+    return expr
+
+
+def viewport_rects(frames: list, start: int, n: int, src_w: int, src_h: int) -> list[tuple]:
+    """取 n 帧的整数裁剪框 (x, y, w, h)，宽高取偶数（nv12 的色度对齐要求）。
+
+    钳制逻辑与 CPU 路径一致：先按 scale 得到 viewport 尺寸，再把中心钳进画面，
+    最后把整数化后的框往画面内收，保证不越界。
+    """
+    out = []
+    for k in range(n):
+        _t, cx, cy, scale = frames[min(start + k, len(frames) - 1)]
+        vw, vh = src_w / scale, src_h / scale
+        cx = min(max(cx, vw / 2.0), src_w - vw / 2.0)
+        cy = min(max(cy, vh / 2.0), src_h - vh / 2.0)
+        w = max(2, int(round(vw)) & ~1)
+        h = max(2, int(round(vh)) & ~1)
+        w = min(w, src_w & ~1)
+        h = min(h, src_h & ~1)
+        x = min(max(int(round(cx - vw / 2.0)), 0), src_w - w)
+        y = min(max(int(round(cy - vh / 2.0)), 0), src_h - h)
+        out.append((x, y, w, h))
+    return out
+
+
+def cursor_positions(track: list, start: int, n: int) -> tuple[list[float], list[float]]:
+    """光标在**源图坐标系**里的逐帧位置，不可见时推到画面外。
+
+    用「推到 -2000」而不是再开一条 overlay enable 链：enable 也是一条同深度的
+    表达式链，能省就省，而且 overlay 在画面外的成本是 0。
+    """
+    xs, ys = [], []
+    for k in range(n):
+        c = track[start + k] if start + k < len(track) else None
+        if c and c[2]:
+            xs.append(round(c[0], 2))
+            ys.append(round(c[1], 2))
+        else:
+            xs.append(-2000.0)
+            ys.append(-2000.0)
+    return xs, ys
+
+
+# --------------------------------------------------------------------------
+# 滤镜图
+# --------------------------------------------------------------------------
+
+
+def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
+                bg_from: str, radius: int, sprite_hw: tuple[int, int]) -> str:
+    """一块 n 帧的完整滤镜图。
+
+    链路：cuda 解码 -> hwdownload -> fps=60 定帧 -> 光标 overlay（源图空间）
+          -> libplacebo（逐帧裁剪/缩放/定位/圆角/纯色底）-> yuv420p
+    `setpts=PTS-STARTPTS` 保证 t 从 0 开始：分段时用了 -ss，PTS 起点不一定是 0，
+    而表达式链是按「块内第几帧」生成的。
+    """
+    src_w, src_h = geo["src_w"], geo["src_h"]
+    cw, ch = geo["cw"], geo["ch"]
+    tw, th, ox, oy = geo["content_w"], geo["content_h"], geo["ox"], geo["oy"]
+
+    rects = viewport_rects(frames, start, n, src_w, src_h)
+    cxv = [float(r[0]) for r in rects]
+    cyv = [float(r[1]) for r in rects]
+    cwv = [float(r[2]) for r in rects]
+    chv = [float(r[3]) for r in rects]
+
+    # 圆角半径归一化到内容的短边，与 CPU 路径的「radius 像素」等价
+    rounding = max(0.0, min(0.5, radius / float(min(tw, th))))
+    lp = (f"libplacebo=w={cw}:h={ch}"
+          f":crop_x='{chain(cxv)}':crop_y='{chain(cyv)}'"
+          f":crop_w='{chain(cwv)}':crop_h='{chain(chv)}'"
+          f":pos_x={ox}:pos_y={oy}:pos_w={tw}:pos_h={th}"
+          f":corner_rounding={rounding:.5f}:fillcolor={bg_from}"
+          f":extra_opts='upscaler=bilinear:downscaler=bilinear'"
+          f":format=yuv420p")
+
+    head = f"[0:v]hwdownload,format=nv12,setpts=PTS-STARTPTS,fps={FPS}[base]"
+    if track:
+        xs, ys = cursor_positions(track, start, n)
+        return (
+            f"{head};"
+            f"[1:v]format=rgba[cur];"
+            f"[base][cur]overlay=x='{chain(xs)}':y='{chain(ys)}':shortest=1"
+            f":format=yuv420 [ov];"
+            f"[ov]{lp}[v]"
+        )
+    return f"{head};[base]{lp}[v]"
+
+
+# --------------------------------------------------------------------------
+# 渲染
+# --------------------------------------------------------------------------
+
+
+def _run(cmd: list[str]) -> tuple[int, str]:
+    r = subprocess.run(cmd, capture_output=True)
+    return r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()
+
+
+def render(cfg: dict) -> int:
+    """跑完一条 GPU 渲染。返回 0 成功 / 1 失败 / 2 环境不支持（调用方可回退 CPU）。"""
+    proj = cfg["proj"]
+    out = cfg["out"]
+    ffmpeg = cfg["ffmpeg"]
+    geo = cfg["geo"]
+    frames = cfg["frames"]
+    track = cfg["track"]
+    start = cfg.get("start", 0)
+    total = len(frames)
+    end = total if cfg.get("preview", 0) <= 0 else min(total, start + cfg["preview"])
+    if end <= start:
+        print(f"GPU 管线: 帧区间为空（start {start} / end {end}）", file=sys.stderr)
+        return 1
+
+    tmp = os.path.join(os.path.dirname(os.path.abspath(out)), ".ssr_gpu")
+    os.makedirs(tmp, exist_ok=True)      # 不用 mkdtemp：见 render.py 的备注（ACL）
+
+    # 光标精灵：**源图尺度**下高度恒为 CURSOR_BASE。
+    # libplacebo 随后按 viewport 缩放它，放大后正好等于 CPU 路径的
+    # CURSOR_BASE * (content_w / vw)，两条路径的光标大小一致。
+    sprite_path = None
+    sprite_hw = (0, 0)
+    if track:
+        sprite = cursorfx.make_cursor(cpu.CURSOR_BASE)
+        sprite_hw = sprite.size
+        sprite_path = os.path.join(tmp, "cursor.rgba")
+        with open(sprite_path, "wb") as f:
+            f.write(np.asarray(sprite, np.uint8).tobytes())
+
+    enc = encoders.encoder_args(cfg["enc_name"], qp=cfg["qp"], mode="render")
+    src_video = cfg["video"]
+
+    parts = []
+    t_all = time.perf_counter()
+    done = 0
+    for s in range(start, end, CHUNK):
+        n = min(CHUNK, end - s)
+        gpath = os.path.join(tmp, "chunk.graph")
+        with open(gpath, "w", encoding="utf-8") as f:
+            f.write(build_graph(geo, frames, track, s, n, cfg["bg_from"],
+                                cfg["radius"], sprite_hw))
+        part = os.path.join(tmp, f"part{len(parts):03d}.mp4")
+        cmd = [ffmpeg, "-y", "-v", "error"]
+        if s > 0:
+            cmd += ["-ss", f"{s / FPS:.6f}"]
+        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src_video]
+        if sprite_path:
+            cmd += ["-stream_loop", "-1", "-f", "rawvideo", "-pix_fmt", "rgba",
+                    "-s", f"{sprite_hw[0]}x{sprite_hw[1]}", "-r", str(FPS),
+                    "-i", sprite_path]
+        cmd += ["-filter_complex_script", gpath, "-map", "[v]", "-frames:v", str(n)]
+        cmd += enc + ["-g", "120", part]
+
+        t0 = time.perf_counter()
+        rc, err = _run(cmd)
+        dt = time.perf_counter() - t0
+        if rc != 0:
+            last = (err.splitlines() or [""])[-1]
+            print(f"GPU 管线 块 {len(parts)}（帧 {s}..{s + n}）失败: {last}", file=sys.stderr)
+            if not parts:
+                shutil.rmtree(tmp, ignore_errors=True)
+                return 2                    # 一块都没成，大概率是环境问题 → 回退 CPU
+            return 1
+        parts.append(part)
+        done += n
+        print(f"  GPU 块 {len(parts):2d}: 帧 {s}..{s + n}  "
+              f"{1000 * dt / n:5.1f} ms/帧  累计 {done}/{end - start}", flush=True)
+
+    # 拼接（-c copy 无损，块之间没有重编码损失）
+    if len(parts) == 1:
+        video_only = parts[0]
+    else:
+        listfile = os.path.join(tmp, "list.txt")
+        with open(listfile, "w", encoding="utf-8") as f:
+            for p in parts:
+                f.write("file '" + p.replace("\\", "/") + "'\n")
+        video_only = os.path.join(tmp, "video.mp4")
+        rc, err = _run([ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                        "-i", listfile, "-c", "copy", video_only])
+        if rc != 0:
+            print("GPU 管线 拼接失败: " + (err.splitlines() or [""])[-1], file=sys.stderr)
+            return 1
+
+    # 音频：与 CPU 路径共用 audio.build_mix，视频流原样 copy 不重编
+    tracks = cfg.get("audio_tracks") or []
+    if tracks:
+        dur_s = (end - start) / FPS
+        a_inputs, a_filter, a_count = audio.build_mix(
+            tracks, proj, cfg["video_t0_us"], start / FPS, dur_s, cfg.get("audio_cfg"))
+    else:
+        a_inputs, a_filter, a_count = [], "", 0
+
+    if a_count:
+        cmd = [ffmpeg, "-y", "-v", "error", "-i", video_only] + a_inputs
+        cmd += ["-filter_complex", a_filter, "-map", "0:v:0", "-map", "[aout]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", audio.AAC_BITRATE,
+                "-ar", str(audio.SAMPLE_RATE), "-ac", str(audio.CHANNELS), out]
+        rc, err = _run(cmd)
+        if rc != 0:
+            print("GPU 管线 混音失败: " + (err.splitlines() or [""])[-1], file=sys.stderr)
+            return 1
+        print(f"音频: {a_count} 轨混入 {audio.summary(tracks)} → AAC {audio.AAC_BITRATE}")
+    else:
+        shutil.move(video_only, out)
+
+    shutil.rmtree(tmp, ignore_errors=True)
+    dt = time.perf_counter() - t_all
+    frames_n = end - start
+    size = os.path.getsize(out) if os.path.exists(out) else 0
+    print(f"完成 → {out}  ({size / 1048576:.2f} MiB)")
+    print(f"GPU 管线: {frames_n} 帧 / {dt:.2f}s = {frames_n / dt:.2f} fps"
+          f"（{1000 * dt / frames_n:.1f} ms/帧，{frames_n / dt / FPS:.2f}× 实时）")
+    return 0

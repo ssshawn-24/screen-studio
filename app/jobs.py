@@ -21,10 +21,23 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
 TOOLS = ROOT / "tools"
-REC_DIR = ROOT / "recordings"
-PY = sys.executable
+DATA_ROOT = (Path(sys.executable).resolve().parent
+             if getattr(sys, "frozen", False) else ROOT)
+REC_DIR = DATA_ROOT / "recordings"
+
+# 打包后 sys.executable 是 app 自己的 exe，不能当解释器用。launcher.py 里留了
+# `--run <script.py>` 的分发入口：冻结状态下所有子进程都走它。
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def tool_cmd(script: str) -> list[str]:
+    """跑 tools/ 下某个脚本的命令行前缀。源码运行用当前解释器，打包后用自身 exe。"""
+    if FROZEN:
+        return [sys.executable, "--run", script]
+    return [sys.executable, script]
+
 
 FRAME_RE = re.compile(r"(\d+)/(\d+)\s+frames")
 
@@ -149,7 +162,7 @@ class Manager:
         name = time.strftime("rec-%Y%m%d-%H%M%S") + ".ssproj"
         out = REC_DIR / name
 
-        cmd = [PY, str(TOOLS / "ssr_capture.py"), "-o", str(out),
+        cmd = tool_cmd(str(TOOLS / "ssr_capture.py")) + ["-o", str(out),
                "-d", str(display), "--fps", str(fps), "--qp", str(qp),
                "-e", encoder]
         # 两条轨各自指定设备；都没选就不录音频（--audio none），避免在无设备的机器上
@@ -193,7 +206,7 @@ class Manager:
     def autozoom(self, proj: str) -> Task:
         if self.busy():
             raise RuntimeError("已有任务在运行")
-        cmd = [PY, str(TOOLS / "autozoom.py"), proj]
+        cmd = tool_cmd(str(TOOLS / "autozoom.py")) + [proj]
         task = Task("autozoom", f"自动缩放 {os.path.basename(proj)}", proj)
         with self._lock:
             self.task = task
@@ -206,7 +219,7 @@ class Manager:
         if self.busy():
             raise RuntimeError("已有任务在运行")
         out = os.path.join(proj, "render.mp4")
-        cmd = [PY, str(TOOLS / "render.py"), proj, "--out", out]
+        cmd = tool_cmd(str(TOOLS / "render.py")) + [proj, "--out", out]
         if padding is not None:
             cmd += ["--padding", str(padding)]
         if radius is not None:
@@ -237,7 +250,7 @@ class Manager:
                 stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                cwd=str(ROOT),
+                cwd=str(DATA_ROOT),
                 text=True,
                 encoding="utf-8",
                 errors="replace",

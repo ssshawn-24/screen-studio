@@ -99,9 +99,67 @@ class ComposeCtx:
         ]
 
 
-def compose_fast(ctx: ComposeCtx, content: Image.Image) -> np.ndarray:
-    """content: 已画好光标/脉冲的 (cw x ch) RGB。返回复用后的输出 buffer。"""
-    rgb = np.asarray(content)
+class MotionBlur:
+    """内容空间的方向模糊（动态模糊）。
+
+    为什么不是「和上一帧混合」：那是拖影，UI 上的文字会变成双影。真正的
+    运动模糊是在一帧内部沿运动方向做多次采样，静态画面完全不受影响。
+
+    强度来自 viewport 的逐帧位移，换算到输出像素：
+
+        shift = -(Δcx, Δcy) * content_w / vw        # 视口右移 = 内容左移
+
+    采样 3 个抽头（当前帧、后 1 份、后 2 份），权重 4:2:1。位移不足半个
+    像素时直接返回原数组，不产生任何开销。
+
+    缓冲区全部预分配：1080p 一帧 4.2 MB，每帧重新申请会把内存带宽吃满。
+    """
+
+    def __init__(self, w: int, h: int):
+        self.acc = np.empty((h, w, 3), np.uint16)
+        self.scratch = np.empty((h, w, 3), np.uint8)
+        self.out = np.empty((h, w, 3), np.uint8)
+
+    @staticmethod
+    def _shifted(dst: np.ndarray, src: np.ndarray, dx: int, dy: int) -> None:
+        """dst = src 平移 (dx,dy)，空出来的边用边缘像素重复（否则画布边缘会出现黑边）。"""
+        h, w = src.shape[:2]
+        yd0, ys0 = max(0, dy), max(0, -dy)
+        xd0, xs0 = max(0, dx), max(0, -dx)
+        yd1, ys1 = h - max(0, -dy), h - max(0, dy)
+        xd1, xs1 = w - max(0, -dx), w - max(0, dx)
+        if xd1 <= xd0 or yd1 <= yd0:
+            dst[:] = src
+            return
+        dst[yd0:yd1, xd0:xd1] = src[ys0:ys1, xs0:xs1]
+        if xd0 > 0:
+            dst[yd0:yd1, :xd0] = dst[yd0:yd1, xd0:xd0 + 1]
+        if xd1 < w:
+            dst[yd0:yd1, xd1:] = dst[yd0:yd1, xd1 - 1:xd1]
+        if yd0 > 0:
+            dst[:yd0, :] = dst[yd0:yd0 + 1, :]
+        if yd1 < h:
+            dst[yd1:, :] = dst[yd1 - 1:yd1, :]
+
+    def apply(self, rgb: np.ndarray, dx: float, dy: float) -> np.ndarray:
+        step = max(abs(dx), abs(dy))
+        if step < 0.5:
+            return rgb
+        ix, iy = int(round(dx)), int(round(dy))
+        self.acc[:] = rgb
+        self.acc *= 4
+        for mul, reps in ((1, 2), (2, 1)):
+            self._shifted(self.scratch, rgb, ix * mul, iy * mul)
+            for _ in range(reps):
+                self.acc += self.scratch
+        np.floor_divide(self.acc, 7, out=self.acc)
+        self.out[:] = self.acc
+        return self.out
+
+
+def compose_fast(ctx: ComposeCtx, content) -> np.ndarray:
+    """content: 已画好光标/脉冲的 (cw x ch) RGB（PIL 图或 numpy 视图）。"""
+    rgb = content if isinstance(content, np.ndarray) else np.asarray(content)
     r, cw, ch, ox, oy = ctx.r, ctx.cw, ctx.ch, ctx.ox, ctx.oy
     out = ctx.buf
 
@@ -296,6 +354,28 @@ def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
 # --------------------------------------------------------------------------
 
 
+def content_rect(cw: int, ch: int, src_w: int, src_h: int, pad: int) -> tuple:
+    """内容区的 (w, h, ox, oy)：与画布同比例、居中、四周留 pad。CPU/GPU 两条路径共用。"""
+    w = cw - 2 * pad
+    h = int(round(w * src_h / src_w))
+    if h > ch - 2 * pad:
+        h = ch - 2 * pad
+        w = int(round(h * src_w / src_h))
+    return w, h, (cw - w) // 2, (ch - h) // 2
+
+
+def motion_blur_cfg(settings: dict) -> tuple[bool, float]:
+    """settings.motionBlur 既接受布尔（P3 占位就是这么写的），也接受 {enabled,strength}。"""
+    mb = settings.get("motionBlur", False)
+    if isinstance(mb, dict):
+        try:
+            strength = float(mb.get("strength", 0.5))
+        except (TypeError, ValueError):
+            strength = 0.5
+        return bool(mb.get("enabled", False)), max(0.0, min(1.0, strength))
+    return bool(mb), 0.5
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("proj")
@@ -317,6 +397,8 @@ def main() -> int:
     ap.add_argument("--encoder", default="auto",
                     help="auto = 启动时探测（NVIDIA→hevc_nvenc, AMD→hevc_amf, 无硬编→libx265）")
     ap.add_argument("--qp", type=int, default=20)
+    ap.add_argument("--pipeline", choices=("auto", "cpu", "gpu"), default="auto",
+                    help="auto = 画布 >4MP 且本机支持时走 GPU（4K 快 ~5 倍，背景为纯色）")
     ap.add_argument("--ffmpeg", default="ffmpeg")
     a = ap.parse_args()
 
@@ -350,13 +432,7 @@ def main() -> int:
     bg_from = a.bg_from or bgc.get("from", "#1a1a2e")
     bg_to = a.bg_to or bgc.get("to", "#0f3460")
 
-    content_w = cw0 - 2 * pad
-    content_h = int(round(content_w * src_h / src_w))
-    if content_h > ch0 - 2 * pad:
-        content_h = ch0 - 2 * pad
-        content_w = int(round(content_h * src_w / src_h))
-    ox = (cw0 - content_w) // 2
-    oy = (ch0 - content_h) // 2
+    content_w, content_h, ox, oy = content_rect(cw0, ch0, src_w, src_h, pad)
 
     frames = zoom["frames"]
     video = os.path.join(media, "video.mkv")
@@ -386,15 +462,6 @@ def main() -> int:
         else:
             return run_parallel(a, len(frames), out, enc_name)
 
-    # 素材只算一次。放在并行分支之后：分段并行时父进程不合成，没必要为 4K
-    # 先烘一张 33MB 的背景+阴影。ctx 由各工作线程各自持有（见 get_ctx），
-    # 这里再建一份只会白占 ~100MB（4K 时）。
-    bg = make_background(cw0, ch0, bg_from, bg_to).convert("RGBA")
-    mask = make_round_mask(content_w, content_h, radius)
-    margin = 64
-    shadow = make_shadow(mask, margin, max(12, radius * 2), 0.45)
-    sh_dy = 24
-
     track, clicks = [], []
     if not a.no_cursor:
         events = os.path.join(media, "events.bin")
@@ -405,6 +472,47 @@ def main() -> int:
                 events, vt0, dur, FPS, (vs["x"], vs["y"]), src_w, src_h)
             vis = sum(1 for c in track if c and c[2])
             print(f"光标: {len(track)} 帧轨迹，{vis} 帧可见，点击 {len(clicks)} 次")
+
+    mb_on, mb_strength = motion_blur_cfg(settings)
+
+    # GPU 管线：4K 的主力路径。libplacebo 不做渐变背景/阴影/点击脉冲，
+    # 所以只在画布大（>4MP，CPU 路径已经慢到不可用）时才自动选它。
+    if a.pipeline != "cpu" and not a.legacy:
+        import gpu_render                     # 延迟导入：gpu_render 反过来依赖本模块的常量
+        ok, why = gpu_render.probe_support(a.ffmpeg)
+        want = a.pipeline == "gpu" or cw0 * ch0 > 4_000_000
+        if ok and want:
+            if mb_on:
+                print("动态模糊: GPU 管线未实现（需要 --pipeline cpu）")
+            print(f"管线: gpu（cuda 解码 + libplacebo 合成 + {enc_name}，"
+                  f"背景为纯色 {bg_from}，无渐变/阴影/点击脉冲）")
+            rc = gpu_render.render({
+                "proj": a.proj, "out": out, "ffmpeg": a.ffmpeg, "video": video,
+                "enc_name": enc_name, "qp": a.qp, "frames": frames, "track": track,
+                "start": a.start, "preview": a.preview, "bg_from": bg_from,
+                "radius": radius, "audio_tracks": audio_tracks, "audio_cfg": audio_cfg,
+                "video_t0_us": rec.get("videoT0Us") or rec.get("captureStartUs") or 0,
+                "geo": {"src_w": src_w, "src_h": src_h, "cw": cw0, "ch": ch0,
+                        "content_w": content_w, "content_h": content_h,
+                        "ox": ox, "oy": oy},
+            })
+            if rc != 2:
+                return rc
+            print("GPU 管线首块就失败，回退 CPU 合成")
+        elif not ok and want:
+            if a.pipeline == "gpu":
+                print(f"--pipeline gpu 不可用: {why}", file=sys.stderr)
+                return 2
+            print(f"GPU 不可用（{why}），4K 走 CPU 合成（约慢 5 倍）")
+
+    # 素材只算一次。放在并行分支之后：分段并行时父进程不合成，没必要为 4K
+    # 先烘一张 33MB 的背景+阴影。ctx 由各工作线程各自持有（见 get_ctx），
+    # 这里再建一份只会白占 ~100MB（4K 时）。
+    bg = make_background(cw0, ch0, bg_from, bg_to).convert("RGBA")
+    mask = make_round_mask(content_w, content_h, radius)
+    margin = 64
+    shadow = make_shadow(mask, margin, max(12, radius * 2), 0.45)
+    sh_dy = 24
 
     # 分段渲染时用 -ss 定位到该段起点；accurate_seek 默认开启，按帧边界对齐
     dec_cmd = [a.ffmpeg, "-v", "error"]
@@ -449,7 +557,8 @@ def main() -> int:
     n_workers = a.threads if a.threads > 0 else min(4, os.cpu_count() or 2)
     print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  内容 {content_w}x{content_h}  "
           f"pad {pad}  radius {radius}  帧 {start}..{start + limit}  "
-          f"路径 {'legacy' if a.legacy else 'fast'}  合成线程 {n_workers}")
+          f"路径 {'legacy' if a.legacy else 'fast'}  合成线程 {n_workers}"
+          f"{'  动态模糊 %.2f' % mb_strength if mb_on else ''}")
     if a_count:
         print(f"音频: {a_count} 轨混入 {audio.summary(audio_tracks)} → AAC {audio.AAC_BITRATE}")
     elif audio_tracks:
@@ -466,12 +575,41 @@ def main() -> int:
             tls.ctx = c
         return c
 
+    tls_mb = threading.local()
+
+    def get_mb():
+        c = getattr(tls_mb, "mb", None)
+        if c is None:
+            c = MotionBlur(content_w, content_h)
+            tls_mb.mb = c
+        return c
+
+    def mb_step(i):
+        """一帧的模糊位移（输出像素）。视口右移 → 内容左移，所以取负号。
+
+        快门按 0.5 帧算，3 抽头摊开成 2 步，所以单步再除以 2。
+        上限 12 px：硬切镜头/瞬移会让位移爆掉，糊成一片反而更假。
+        """
+        if i <= 0:
+            return 0.0, 0.0
+        _t1, cx1, cy1, sc1 = frames[min(i, len(frames) - 1)]
+        _t0, cx0, cy0, _sc0 = frames[max(0, i - 1)]
+        k = content_w / (src_w / sc1) * 0.25 * mb_strength
+        dx, dy = -(cx1 - cx0) * k, -(cy1 - cy0) * k
+        step = max(abs(dx), abs(dy))
+        if step > 12.0:
+            s = 12.0 / step
+            dx, dy = dx * s, dy * s
+        return dx, dy
+
     def work_fast(i, buf):
         src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
         zf = frames[min(i, len(frames) - 1)]
         cur = track[i] if i < len(track) else (track[-1] if track else None)
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
         content, _box = render_content(src, zf, content_w, content_h, cur, pulses)
+        if mb_on:
+            content = get_mb().apply(np.asarray(content), *mb_step(i))
         return compose_fast(get_ctx(), content).tobytes()
 
     def work_legacy(i, buf):
