@@ -1,4 +1,4 @@
-# screen-studio（P0）
+# screen-studio
 
 一个 Screen Studio 类屏幕录制工具的工作骨架。核心设计只有一句话：
 
@@ -6,7 +6,16 @@
 > 自动缩放、平滑光标、背景圆角、动态模糊全部在导出时由渲染器从这两样数据算出来。
 > 编辑只改参数，从不重新解码已有视频，所以反复调整零画质损失。
 
-当前进度：**P0（采集链路）已跑通并实测**。P1–P5 见文末路线图。
+当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅** —— 已能从 `.ssproj` 直接
+产出带背景/圆角/阴影/自动缩放的成片。P3–P5 见文末路线图。
+
+一键跑通全链路：
+
+```bash
+python tools/ssr_capture.py   -o out.ssproj -d 0 -t 10   # 录
+python tools/autozoom.py        out.ssproj               # 算缩放轨迹
+python tools/render.py          out.ssproj               # 出片 -> out.ssproj/render.mp4
+```
 
 ---
 
@@ -41,10 +50,17 @@ crates/
 tools/
   ssr_capture.py             Python 参考实现（与 Rust 版字节级兼容）
   verify_proj.py             产物校验器，等价于 --inspect
-  make_synthetic_events.py   合成 golden 轨迹（autozoom 的快照测试输入）
+  autozoom.py                自动缩放：事件流 -> 平滑 viewport 轨迹（含 --selftest）
+  render.py                  合成渲染：背景/圆角/阴影/缩放 -> NVENC 成片
+  make_synthetic_events.py   合成 golden 轨迹（autozoom 的测试输入）
   move_cursor_probe.py       光标轨迹探针（本机输入注入被禁时用不上）
-fixtures/    录制样本 + golden 轨迹
+fixtures/    录制样本 + golden 轨迹 + 渲染结果
 ```
+
+**为什么渲染不用 Skia**：本机网络只通 GitHub，crates.io 到不了，`skia-safe` 连
+`cargo check` 都过不了。而 numpy + PIL 已经装好，PIL 自带 LANCZOS 重采样、
+GaussianBlur、抗锯齿圆角遮罩 —— 恰好覆盖 Screen Studio 的全部视觉要素。
+代价是没有 GPU 加速（见下方性能数据）；P3 的实时预览需要换成 GPU 管线。
 
 **为什么有两套实现**：本机没有 MSVC 链接器（无 VS Build Tools / LLVM / MinGW），
 Rust 代码能 `cargo check` 通过但链接不出 exe。Python 版用于把链路跑通并产出
@@ -165,11 +181,22 @@ target/release/ssr-record.exe --inspect out.ssproj
 | 阶段 | 内容 | 出口标准 |
 |---|---|---|
 | **P0** ✅ | 采集 + 事件 + 帧索引 + 项目格式 | 能录 1080p60 并校验回放 |
-| P1 | Skia 合成渲染：背景 / 圆角 / 阴影 / 固定 viewport + 导出 mp4 | 预览与导出同帧一致 |
-| P2 | autozoom（兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧）+ 矢量光标 | 3 段人工评审「像剪的」 |
-| P3 | Electron 编辑器：时间轴、拖拽焦点框、undo/redo、代理预览 | scrub ≥ 30fps |
+| **P1** ✅ | 合成渲染：渐变背景 / 抗锯齿圆角 / 高斯阴影 / 缩放采样 + NVENC 导出 | 像素级校验通过（圆角外露背景、阴影压暗、视口不越界） |
+| **P2** ✅ | autozoom：兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧；`--selftest` 断言零过冲 | 合成场景 3 段、scale 顶到 2.00、无越界 |
+| P3 | Electron 编辑器：时间轴、拖拽焦点框、undo/redo、**GPU 预览** | scrub ≥ 30fps |
 | P4 | 音频双轨 + RNNoise + 4K 硬编导出 | 4K60 ≥ 0.8× 实时 |
-| P5 | 动态模糊、背景库、崩溃恢复、签名安装包 | 可发给 10 个用户 |
+| P5 | 动态模糊、矢量光标重绘、背景库、崩溃恢复、签名安装包 | 可发给 10 个用户 |
+
+### 渲染性能实测（PIL 路径，1920×1080 输出）
+
+| 项 | 值 |
+|---|---|
+| 单帧合成 | 99 ms（含解码/编码管道开销） |
+| 10 秒成片（623 帧） | 约 62 s，≈ 0.16× 实时 |
+| 瓶颈 | `Image.resize` + 两次 `alpha_composite`（整画布 RGBA） |
+
+要提速到实时，三条路（P3 再做）：① 圆角只在四角 24px 内做 alpha 混合，中间整块直拷；
+② 阴影图下采样 2× 再放大（阴影本身是模糊的，无损）；③ 换 GPU 管线（moderngl / Skia）。
 
 核心算法（P2）已经定型，直接抄这个：
 
