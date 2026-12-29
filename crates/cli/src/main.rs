@@ -17,8 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ssr_capture::{
-    build_args, probe_frame_index, read_index, write_index, CaptureConfig, CaptureProcess, Encoder,
-    RecordingDir, Target,
+    build_args, probe_frame_index, read_index, select_encoder, write_index, CaptureConfig,
+    CaptureProcess, Encoder, RecordingDir, Target,
 };
 use ssr_events::{
     enable_per_monitor_dpi_awareness, virtual_screen, ButtonTracker, Event, EventReader, EventWriter,
@@ -35,6 +35,7 @@ struct Args {
     fps: u32,
     seconds: Option<f64>,
     encoder: Encoder,
+    encoder_auto: bool,
     ffmpeg: String,
     ffprobe: String,
     no_events: bool,
@@ -49,6 +50,7 @@ impl Default for Args {
             fps: 60,
             seconds: None,
             encoder: Encoder::HevcNvenc { qp: 18 },
+            encoder_auto: true,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
             no_events: false,
@@ -111,14 +113,22 @@ fn parse_args() -> Result<Args, String> {
             }
             "--encoder" | "-e" => {
                 let v = next(&mut i)?;
-                a.encoder = match v.as_str() {
-                    "hevc_nvenc" => Encoder::HevcNvenc { qp: 18 },
-                    "h264_nvenc" => Encoder::H264Nvenc { qp: 18 },
-                    "h264_amf" => Encoder::H264Amf { qp: 18 },
-                    "libx265" => Encoder::Libx265 { crf: 14 },
-                    "libx264" => Encoder::Libx264 { crf: 14 },
-                    other => return Err(format!("unknown encoder {other}")),
-                };
+                if v == "auto" {
+                    // 不能 continue：会跳过循环末尾的 i += 1，导致死循环
+                    a.encoder_auto = true;
+                } else {
+                    a.encoder_auto = false;
+                    a.encoder = match v.as_str() {
+                        "hevc_nvenc" => Encoder::HevcNvenc { qp: 18 },
+                        "h264_nvenc" => Encoder::H264Nvenc { qp: 18 },
+                        "h264_amf" => Encoder::H264Amf { qp: 18 },
+                        "hevc_amf" => Encoder::HevcAmf { qp: 18 },
+                        "hevc_qsv" => Encoder::HevcQsv { qp: 18 },
+                        "libx265" => Encoder::Libx265 { crf: 14 },
+                        "libx264" => Encoder::Libx264 { crf: 14 },
+                        other => return Err(format!("unknown encoder {other}")),
+                    };
+                }
             }
             "--ffmpeg" => a.ffmpeg = next(&mut i)?,
             "--ffprobe" => a.ffprobe = next(&mut i)?,
@@ -332,10 +342,17 @@ fn run_record(args: Args) -> Result<(), String> {
     }
 
     // --- ffmpeg ---
+    let encoder = if args.encoder_auto {
+        select_encoder("auto", Path::new(&args.ffmpeg))
+            .map_err(|e| format!("编码器探测失败: {e}"))?
+    } else {
+        args.encoder
+    };
+
     let mut cfg = CaptureConfig::new(&video);
     cfg.target = args.target.clone();
     cfg.fps = args.fps;
-    cfg.encoder = args.encoder;
+    cfg.encoder = encoder;
     cfg.ffmpeg = PathBuf::from(&args.ffmpeg);
     cfg.seconds = args.seconds;
     cfg.draw_mouse = false;
@@ -354,7 +371,7 @@ fn run_record(args: Args) -> Result<(), String> {
             .join(" ")
     );
     println!("采集: {}", cfg.target.label());
-    println!("编码: {}  fps={}  → {}", args.encoder.name(), args.fps, video.display());
+    println!("编码: {}  fps={}  → {}", encoder.name(), args.fps, video.display());
     println!("命令: {cmdline}");
     println!("开始录制…… ({} )", match args.seconds {
         Some(s) => format!("{s} 秒后自动停止"),
@@ -450,7 +467,7 @@ fn run_record(args: Args) -> Result<(), String> {
         &dir,
         &id,
         &args.target,
-        args.encoder,
+        encoder,
         frames.len(),
         duration_us,
         event_count,

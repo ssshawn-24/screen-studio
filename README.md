@@ -239,6 +239,40 @@ target/release/ssr-record.exe --inspect out.ssproj
 会摘掉继承的 ACL**，于是子进程里的 ffmpeg 打开输出文件报 `Permission denied`。
 分段渲染用 `os.makedirs`（继承父目录 ACL）才正常。
 
+---
+
+## 编码器适配：一份代码同时跑 NVIDIA 和 AMD
+
+同一个程序要跑在两类机器上：开发机（NVIDIA，`hevc_nvenc`）和
+目标机 RX 6750 GRE（AMD RDNA2，只有 `hevc_amf` / `h264_amf`）。
+所以编码器**不能写死**，必须启动时探测（`tools/encoders.py`）。
+
+候选顺序：`hevc_nvenc → hevc_amf → h264_amf → hevc_qsv → libx265 → libx264`
+（`--encoder auto`，默认值）
+
+> **RDNA2 不支持 AV1 硬件编码**（AV1 编码是 RDNA3 才有）。6750 GRE 只能解 AV1，
+> 不能编 AV1。所以候选里故意不出现 `av1_amf`——ffmpeg 里有这个编码器名，
+> 但在 RDNA2 上跑必然会失败。
+
+探测踩了两个坑，都必须记住：
+
+1. **不能用 `-f null -` 试编码**。null muxer 对部分硬件编码器会报
+   `Nothing was written into output file`，产生**假阴性**——明明能用的编码器被判死。
+   必须走真封装（`-f matroska -`），并检查真的产出了字节。
+2. **AMF 对软件帧（`testsrc2`）会拒绝初始化**，报 `-22 Invalid argument`，
+   但对 D3D11 硬件帧正常。所以 AMF 类编码器在软帧探测失败后，
+   必须用与录制完全一致的 `ddagrab` 路径**复验**，否则目标机会被误判成
+   "无硬编"，一路掉到 CPU 的 `libx265`（慢 5 倍以上）。
+
+**新机器上先验证编码器**：
+
+```bash
+python -c "import sys;sys.path.insert(0,'tools');import encoders;print(encoders.all_available('ffmpeg','render'))"
+```
+
+6750 GRE 上期望看到 `hevc_amf` 或 `h264_amf` 出现在列表里。若只有 `libx265/libx264`，
+说明 AMF 不可用，检查驱动版本（需要较新的 Adrenalin）后重试。
+
 核心算法（P2）已经定型，直接抄这个：
 
 ```

@@ -23,6 +23,74 @@ use std::thread;
 use ssr_events::EventWriter;
 
 // ---------------------------------------------------------------------------
+// 编码器探测
+// ---------------------------------------------------------------------------
+
+/// 候选顺序：先硬编（快），再软编（慢但一定能用）。
+/// 目标机 RX 6750 GRE（RDNA2）没有 NVENC，只有 hevc_amf / h264_amf；
+/// 且 RDNA2 不支持 AV1 编码，所以候选里不出现 av1_amf。
+pub const ENCODER_CANDIDATES: [&str; 6] = [
+    "hevc_nvenc", "hevc_amf", "h264_amf", "hevc_qsv", "libx265", "libx264",
+];
+
+const SOFT_SRC: [&str; 4] = ["-f", "lavfi", "-i", "testsrc2=d=0.1:s=256x144:r=15"];
+const CAP_SRC: [&str; 8] = [
+    "-f", "lavfi", "-i", "ddagrab=output_idx=0:framerate=30",
+    "-vf", "hwdownload,format=bgra,format=yuv420p", "-frames:v", "10",
+];
+
+fn try_encode(src: &[&str], enc: &Encoder, ffmpeg: &Path) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-v", "error", "-nostdin"]);
+    cmd.args(src);
+    cmd.args(enc.args());
+    cmd.args(["-pix_fmt", "yuv420p", "-f", "matroska", "-"]);
+    match cmd.output() {
+        Ok(o) => o.status.success() && o.stdout.len() > 512,
+        Err(_) => false,
+    }
+}
+
+/// 真的编码一段来判断可用性。两个坑：
+/// 1. 不能用 `-f null -`：null muxer 对部分硬编会报 "Nothing was written"，
+///    造成假阴性；必须走真封装。
+/// 2. AMF 对软件帧（testsrc2）会拒绝初始化，但对 D3D11 硬件帧正常 →
+///    AMF 类编码器在软帧失败后必须用 ddagrab 路径复验。
+pub fn probe_encoder(name: &str, ffmpeg: &Path) -> bool {
+    let enc = match Encoder::from_name(name, 25) {
+        Some(e) => e,
+        None => return false,
+    };
+    if try_encode(&SOFT_SRC, &enc, ffmpeg) {
+        return true;
+    }
+    if name.ends_with("_amf") {
+        return try_encode(&CAP_SRC, &enc, ffmpeg);
+    }
+    false
+}
+
+/// 选第一个真正可用的编码器。prefer 不是 auto 时优先试它。
+pub fn select_encoder(prefer: &str, ffmpeg: &Path) -> io::Result<Encoder> {
+    let mut cands: Vec<&str> = ENCODER_CANDIDATES.to_vec();
+    if !prefer.is_empty() && prefer != "auto" {
+        cands.retain(|c| *c != prefer);
+        cands.insert(0, prefer);
+    }
+    for name in cands {
+        if probe_encoder(name, ffmpeg) {
+            if let Some(e) = Encoder::from_name(name, 18) {
+                return Ok(e);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no usable video encoder (tried all candidates)",
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
 
@@ -57,6 +125,9 @@ pub enum Encoder {
     HevcNvenc { qp: u8 },
     H264Nvenc { qp: u8 },
     H264Amf { qp: u8 },
+    /// AMD RDNA2 的 HEVC 硬编（RX 6750 GRE 等）。注意 RDNA2 不支持 AV1 编码。
+    HevcAmf { qp: u8 },
+    HevcQsv { qp: u8 },
     /// 软件回落，crf 14 ≈ 视觉无损。
     Libx265 { crf: u8 },
     Libx264 { crf: u8 },
@@ -68,9 +139,25 @@ impl Encoder {
             Encoder::HevcNvenc { .. } => "hevc_nvenc",
             Encoder::H264Nvenc { .. } => "h264_nvenc",
             Encoder::H264Amf { .. } => "h264_amf",
+            Encoder::HevcAmf { .. } => "hevc_amf",
+            Encoder::HevcQsv { .. } => "hevc_qsv",
             Encoder::Libx265 { .. } => "libx265",
             Encoder::Libx264 { .. } => "libx264",
         }
+    }
+
+    /// 按名字构造。未知名字返回 None。
+    pub fn from_name(name: &str, qp: u8) -> Option<Encoder> {
+        Some(match name {
+            "hevc_nvenc" => Encoder::HevcNvenc { qp },
+            "h264_nvenc" => Encoder::H264Nvenc { qp },
+            "h264_amf" => Encoder::H264Amf { qp },
+            "hevc_amf" => Encoder::HevcAmf { qp },
+            "hevc_qsv" => Encoder::HevcQsv { qp },
+            "libx265" => Encoder::Libx265 { crf: qp.saturating_sub(4) },
+            "libx264" => Encoder::Libx264 { crf: qp.saturating_sub(4) },
+            _ => return None,
+        })
     }
 
     fn args(&self) -> Vec<String> {
@@ -101,9 +188,9 @@ impl Encoder {
                 s(&mut v, "-qp");
                 v.push(qp.to_string());
             }
-            Encoder::H264Amf { qp } => {
+            Encoder::H264Amf { qp } | Encoder::HevcAmf { qp } => {
                 s(&mut v, "-c:v");
-                s(&mut v, "h264_amf");
+                s(&mut v, self.name());
                 s(&mut v, "-quality");
                 s(&mut v, "speed");
                 s(&mut v, "-rc");
@@ -111,6 +198,12 @@ impl Encoder {
                 s(&mut v, "-qp_i");
                 v.push(qp.to_string());
                 s(&mut v, "-qp_p");
+                v.push(qp.to_string());
+            }
+            Encoder::HevcQsv { qp } => {
+                s(&mut v, "-c:v");
+                s(&mut v, "hevc_qsv");
+                s(&mut v, "-global_quality");
                 v.push(qp.to_string());
             }
             Encoder::Libx265 { crf } => {

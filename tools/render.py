@@ -39,6 +39,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 import cursorfx
+import encoders
 
 FPS = 60
 CURSOR_BASE = 44          # 光标的源图基准高度（px），输出时随 scale 等比放大
@@ -205,7 +206,7 @@ def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses) -> tuple
 # --------------------------------------------------------------------------
 
 
-def run_parallel(a, total: int, out: str) -> int:
+def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
     """把时间轴切成 N 段，各起一个独立进程渲染，最后无损拼接。
 
     为什么是进程而不是线程：实测 12 核机器上 4 线程只有 45ms（不如单线程 42ms），
@@ -250,8 +251,8 @@ def run_parallel(a, total: int, out: str) -> int:
                 cmd += ["--bg-to", a.bg_to]
             if a.no_cursor:
                 cmd += ["--no-cursor"]
-            if a.encoder != "hevc_nvenc":
-                cmd += ["--encoder", a.encoder]
+            if enc_name != "hevc_nvenc":
+                cmd += ["--encoder", enc_name]
             if a.ffmpeg != "ffmpeg":
                 cmd += ["--ffmpeg", a.ffmpeg]
             procs.append((j, p, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
@@ -310,7 +311,8 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=0,
                     help="合成线程数，0 = min(4, cpu)。线程受 GIL 限制，通常不如 --jobs")
     ap.add_argument("--out", default=None)
-    ap.add_argument("--encoder", default="hevc_nvenc")
+    ap.add_argument("--encoder", default="auto",
+                    help="auto = 启动时探测（NVIDIA→hevc_nvenc, AMD→hevc_amf, 无硬编→libx265）")
     ap.add_argument("--qp", type=int, default=20)
     ap.add_argument("--ffmpeg", default="ffmpeg")
     a = ap.parse_args()
@@ -361,9 +363,13 @@ def main() -> int:
     video = os.path.join(media, "video.mkv")
     out = a.out or os.path.join(a.proj, "render.mp4")
 
+    enc_name = a.encoder
+    if enc_name == "auto":
+        enc_name = encoders.select(ffmpeg=a.ffmpeg, mode="render")
+
     # 只有「从头渲染整片」才走分段并行；带 --start/--preview 的是子任务本身
     if a.jobs > 1 and a.start == 0 and a.preview == 0 and not a.legacy:
-        return run_parallel(a, len(frames), out)
+        return run_parallel(a, len(frames), out, enc_name)
 
     track, clicks = [], []
     if not a.no_cursor:
@@ -387,12 +393,8 @@ def main() -> int:
 
     enc_cmd = [a.ffmpeg, "-y", "-v", "error",
                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cw0}x{ch0}", "-r", str(FPS),
-               "-i", "-",
-               "-vf", "format=yuv420p", "-c:v", a.encoder]
-    if a.encoder.endswith("_nvenc"):
-        enc_cmd += ["-preset", "p5", "-rc", "constqp", "-qp", str(a.qp)]
-    else:
-        enc_cmd += ["-preset", "fast", "-crf", str(a.qp)]
+               "-i", "-", "-vf", "format=yuv420p"]
+    enc_cmd += encoders.encoder_args(enc_name, qp=a.qp, mode="render")
     enc_cmd += ["-g", "120", out]
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=content_w * 4 * 4)

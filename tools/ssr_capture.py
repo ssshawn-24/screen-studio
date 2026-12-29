@@ -25,6 +25,8 @@ import threading
 import time
 from ctypes import wintypes
 
+import encoders
+
 # --------------------------------------------------------------------------
 # 二进制布局（务必与 crates/events、crates/capture 保持一致）
 # --------------------------------------------------------------------------
@@ -199,18 +201,19 @@ class EventSink:
 # --------------------------------------------------------------------------
 
 ENCODERS = {
-    "hevc_nvenc": ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "ull",
-                   "-rc", "constqp", "-qp", "18"],
-    "h264_nvenc": ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "ull",
-                   "-rc", "constqp", "-qp", "18"],
-    "h264_amf": ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp",
-                 "-qp_i", "18", "-qp_p", "18"],
-    "libx265": ["-c:v", "libx265", "-preset", "ultrafast", "-crf", "14"],
-    "libx264": ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "14"],
+    # 仅保留名字供 argparse 的 choices 使用；真实参数由 encoders.encoder_args 生成
+    "hevc_nvenc": [],
+    "hevc_amf": [],
+    "h264_nvenc": [],
+    "h264_amf": [],
+    "hevc_qsv": [],
+    "libx265": [],
+    "libx264": [],
 }
 
 
-def build_args(out: str, display: int, fps: int, encoder: str, seconds: float | None) -> list[str]:
+def build_args(out: str, display: int, fps: int, encoder: str,
+               seconds: float | None, qp: int = 18) -> list[str]:
     a = ["-hide_banner", "-y", "-loglevel", "warning", "-nostats"]
     # -progress 走 stdout 且不受 loglevel 抑制：用它拿到第一帧真正到达的时刻，
     # 这才是视频 t=0 的墙钟锚点。进程启动时刻比它早 ~900ms（d3d11 + ddagrab 冷启动）。
@@ -219,7 +222,7 @@ def build_args(out: str, display: int, fps: int, encoder: str, seconds: float | 
           f"ddagrab=output_idx={display}:framerate={fps}:draw_mouse=0"]
     a += ["-vf", "hwdownload,format=bgra,"
                  "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"]
-    a += ENCODERS[encoder]
+    a += encoders.encoder_args(encoder, qp=qp, mode="capture")
     a += ["-pix_fmt", "yuv420p", "-g", "120"]
     a += ["-fps_mode", "passthrough"]
     a += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
@@ -286,7 +289,10 @@ def main() -> int:
     ap.add_argument("-d", "--display", type=int, default=0)
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("-t", "--seconds", type=float, default=None)
-    ap.add_argument("-e", "--encoder", default="hevc_nvenc", choices=list(ENCODERS))
+    ap.add_argument("-e", "--encoder", default="auto",
+                    choices=["auto"] + list(ENCODERS),
+                    help="auto = 启动时探测（NVIDIA→hevc_nvenc, AMD→hevc_amf）")
+    ap.add_argument("--qp", type=int, default=18, help="量化值，越小越接近无损")
     ap.add_argument("--ffmpeg", default="ffmpeg")
     ap.add_argument("--ffprobe", default="ffprobe")
     ap.add_argument("--no-events", action="store_true")
@@ -306,9 +312,13 @@ def main() -> int:
         os.makedirs(d, exist_ok=True)
 
     video = os.path.join(media, "video.mkv")
-    cmd = [args.ffmpeg] + build_args(video, args.display, args.fps, args.encoder, args.seconds)
+    enc = args.encoder
+    if enc == "auto":
+        enc = encoders.select(ffmpeg=args.ffmpeg, mode="capture")
+    cmd = [args.ffmpeg] + build_args(video, args.display, args.fps, enc,
+                                     args.seconds, qp=args.qp)
     print("采集: display:%d" % args.display)
-    print("编码: %s  fps=%d" % (args.encoder, args.fps))
+    print("编码: %s (%s)  fps=%d  qp=%d" % (enc, encoders.label(enc), args.fps, args.qp))
     print("开始录制…… (%s)" % ("%g 秒后停止" % args.seconds if args.seconds else "按回车停止"))
 
     t_start = time.perf_counter()
@@ -420,7 +430,7 @@ def main() -> int:
                 "virtualScreen": {"x": screen[0], "y": screen[1], "w": screen[2], "h": screen[3]},
                 "dpr": 1.0,
             },
-            "encoder": args.encoder,
+            "encoder": enc,
             "clock": "qpc",
             "captureStartUs": capture_start_us,
             "videoT0Us": video_t0_box[0],
