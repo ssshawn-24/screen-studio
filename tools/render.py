@@ -29,8 +29,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -202,6 +205,94 @@ def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses) -> tuple
 # --------------------------------------------------------------------------
 
 
+def run_parallel(a, total: int, out: str) -> int:
+    """把时间轴切成 N 段，各起一个独立进程渲染，最后无损拼接。
+
+    为什么是进程而不是线程：实测 12 核机器上 4 线程只有 45ms（不如单线程 42ms），
+    PIL 的 resize 不释放 GIL，线程并行拿不到任何东西。进程级并行才能真正吃满多核。
+    """
+    import math
+    import shutil
+    import tempfile
+
+    jobs = max(1, a.jobs)
+    # 临时目录必须落在 workspace 内：系统 Temp 在沙箱下不可写。
+    # 并且**不能用 tempfile.mkdtemp** —— 它用 mode 0700 建目录，在 Windows 上会把
+    # 继承的 ACL 摘掉，于是子进程里的 ffmpeg 打开输出文件报 "Permission denied"。
+    # os.makedirs 默认继承父目录 ACL，子进程才写得进去。
+    import uuid
+    segroot = os.path.join(os.path.dirname(os.path.abspath(out)), ".ssr_segments")
+    os.makedirs(segroot, exist_ok=True)
+    tmpdir = os.path.join(segroot, "seg_" + uuid.uuid4().hex[:8])
+    os.makedirs(tmpdir, exist_ok=True)
+    chunk = math.ceil(total / jobs)
+    segs, procs = [], []
+    print(f"分段并行: {jobs} 段 × 约 {chunk} 帧，共 {total} 帧")
+    try:
+        for j in range(jobs):
+            s = j * chunk
+            n = min(chunk, total - s)
+            if n <= 0:
+                break
+            p = os.path.join(tmpdir, f"part{j:02d}.mp4")
+            cmd = [sys.executable, os.path.abspath(__file__), a.proj,
+                   "--start", str(s), "--preview", str(n), "--threads", "1",
+                   "--qp", str(a.qp), "--out", p]
+            if a.canvas:
+                cmd += ["--canvas", a.canvas]
+            if a.padding is not None:
+                cmd += ["--padding", str(a.padding)]
+            if a.radius is not None:
+                cmd += ["--radius", str(a.radius)]
+            if a.bg_from:
+                cmd += ["--bg-from", a.bg_from]
+            if a.bg_to:
+                cmd += ["--bg-to", a.bg_to]
+            if a.no_cursor:
+                cmd += ["--no-cursor"]
+            if a.encoder != "hevc_nvenc":
+                cmd += ["--encoder", a.encoder]
+            if a.ffmpeg != "ffmpeg":
+                cmd += ["--ffmpeg", a.ffmpeg]
+            procs.append((j, p, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.PIPE)))
+            segs.append(p)
+            print(f"  段 {j}: 帧 {s}..{s + n}  -> {os.path.basename(p)}", flush=True)
+
+        fail = 0
+        for j, p, pr in procs:
+            err = pr.stderr.read().decode("utf-8", "replace")
+            if pr.wait() != 0:
+                print(f"  段 {j} 失败 (rc={pr.returncode}):\n{err.strip()[-600:]}",
+                      file=sys.stderr)
+                fail += 1
+        if fail:
+            return 1
+
+        listfile = os.path.join(tmpdir, "list.txt")
+        with open(listfile, "w", encoding="utf-8") as f:
+            for p in segs:
+                f.write("file '" + p.replace("\\", "/") + "'\n")
+        cc = subprocess.run([a.ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                             "-i", listfile, "-c", "copy", out], capture_output=True)
+        if cc.returncode != 0:
+            print("拼接失败: " + cc.stderr.decode("utf-8", "replace")[:300], file=sys.stderr)
+            return 1
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        try:
+            os.rmdir(segroot)
+        except OSError:
+            pass
+
+    size = os.path.getsize(out) if os.path.exists(out) else 0
+    print(f"完成 → {out}  ({size/1048576:.2f} MiB, {jobs} 段并行)")
+    return 0
+
+
+# --------------------------------------------------------------------------
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("proj")
@@ -211,8 +302,13 @@ def main() -> int:
     ap.add_argument("--bg-from", default=None)
     ap.add_argument("--bg-to", default=None)
     ap.add_argument("--preview", type=int, default=0, help="只渲染前 N 帧")
+    ap.add_argument("--start", type=int, default=0, help="起始帧（分段并行时由主进程传入）")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="分段并行进程数：每段独立解码/合成/编码后拼接")
     ap.add_argument("--no-cursor", action="store_true", help="不重绘光标，用于 A/B 对比")
     ap.add_argument("--legacy", action="store_true", help="旧合成路径，A/B 对比用")
+    ap.add_argument("--threads", type=int, default=0,
+                    help="合成线程数，0 = min(4, cpu)。线程受 GIL 限制，通常不如 --jobs")
     ap.add_argument("--out", default=None)
     ap.add_argument("--encoder", default="hevc_nvenc")
     ap.add_argument("--qp", type=int, default=20)
@@ -265,6 +361,10 @@ def main() -> int:
     video = os.path.join(media, "video.mkv")
     out = a.out or os.path.join(a.proj, "render.mp4")
 
+    # 只有「从头渲染整片」才走分段并行；带 --start/--preview 的是子任务本身
+    if a.jobs > 1 and a.start == 0 and a.preview == 0 and not a.legacy:
+        return run_parallel(a, len(frames), out)
+
     track, clicks = [], []
     if not a.no_cursor:
         events = os.path.join(media, "events.bin")
@@ -276,8 +376,12 @@ def main() -> int:
             vis = sum(1 for c in track if c and c[2])
             print(f"光标: {len(track)} 帧轨迹，{vis} 帧可见，点击 {len(clicks)} 次")
 
-    dec_cmd = [a.ffmpeg, "-v", "error", "-i", video,
-               "-vf", f"fps={FPS}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    # 分段渲染时用 -ss 定位到该段起点；accurate_seek 默认开启，按帧边界对齐
+    dec_cmd = [a.ffmpeg, "-v", "error"]
+    if a.start > 0:
+        dec_cmd += ["-ss", f"{a.start / FPS:.6f}"]
+    dec_cmd += ["-i", video, "-vf", f"fps={FPS}", "-f", "rawvideo",
+                "-pix_fmt", "rgb24", "-"]
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            bufsize=content_w * 4 * 4)
 
@@ -294,50 +398,142 @@ def main() -> int:
                            bufsize=content_w * 4 * 4)
 
     frame_bytes = src_w * src_h * 3
-    limit = a.preview if a.preview > 0 else len(frames)
-    limit = min(limit, len(frames))
+    total = len(frames)
+    start = max(0, min(a.start, max(0, total - 1)))
+    limit = a.preview if a.preview > 0 else total - start
+    limit = max(0, min(limit, total - start))
     written = 0
-    last = None
 
+    n_workers = a.threads if a.threads > 0 else min(4, os.cpu_count() or 2)
     print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  内容 {content_w}x{content_h}  "
-          f"pad {pad}  radius {radius}  frames {limit}  "
-          f"路径 {'legacy' if a.legacy else 'fast'}")
-    try:
-        for i in range(limit):
-            buf = dec.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                if last is None:
-                    break
-                src = last
-            else:
-                src = Image.fromarray(
-                    np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
-                last = src
-            zf = frames[min(i, len(frames) - 1)]
-            cur = track[i] if i < len(track) else (track[-1] if track else None)
-            pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
-            content, _box = render_content(src, zf, content_w, content_h, cur, pulses)
-            if a.legacy:
-                canvas = compose_legacy(src, zf, mask, content_w, content_h, ox, oy,
-                                        bg, shadow, margin, sh_dy, cur=cur, pulses=pulses)
-                enc.stdin.write(canvas.convert("RGB").tobytes())
-            else:
-                arr = compose_fast(ctx, content)
-                enc.stdin.write(arr.tobytes())
-            written += 1
-            if written % 60 == 0:
-                print(f"  {written}/{limit}  frames", flush=True)
-    finally:
+          f"pad {pad}  radius {radius}  帧 {start}..{start + limit}  "
+          f"路径 {'legacy' if a.legacy else 'fast'}  合成线程 {n_workers}")
+
+    # 每个工作线程独占一份 ComposeCtx（含可复用输出 buffer），避免跨线程踩 buffer
+    tls = threading.local()
+
+    def get_ctx():
+        c = getattr(tls, "ctx", None)
+        if c is None:
+            c = ComposeCtx(cw0, ch0, content_w, content_h, ox, oy, radius,
+                           bg, shadow, margin, sh_dy, mask)
+            tls.ctx = c
+        return c
+
+    def work_fast(i, buf):
+        src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
+        zf = frames[min(i, len(frames) - 1)]
+        cur = track[i] if i < len(track) else (track[-1] if track else None)
+        pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
+        content, _box = render_content(src, zf, content_w, content_h, cur, pulses)
+        return compose_fast(get_ctx(), content).tobytes()
+
+    def work_legacy(i, buf):
+        src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
+        _t, cx, cy, scale = frames[min(i, len(frames) - 1)]
+        zf = frames[min(i, len(frames) - 1)]
+        cur = track[i] if i < len(track) else (track[-1] if track else None)
+        pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
+        canvas = compose_legacy(src, zf, mask, content_w, content_h, ox, oy,
+                                bg, shadow, margin, sh_dy, cur=cur, pulses=pulses)
+        return canvas.convert("RGB").tobytes()
+
+    work = work_legacy if a.legacy else work_fast
+
+    def finish():
         try:
             enc.stdin.close()
         except Exception:
             pass
-        dec.stdout.close()
+        try:
+            dec.stdout.close()
+        except Exception:
+            pass
         dec.wait()
         err = enc.stderr.read().decode("utf-8", "replace").strip()
         enc.wait()
         if err:
             print("ffmpeg: " + err.splitlines()[-1], file=sys.stderr)
+
+    if n_workers <= 1:
+        # 单线程直接循环：无线程/队列开销。实测线程受 GIL 限制（PIL resize 不释放），
+        # 4 线程只有 45ms，还不如这份 42ms，所以 1 就是最优的单段参数。
+        try:
+            for k in range(limit):
+                buf = dec.stdout.read(frame_bytes)
+                if len(buf) < frame_bytes:
+                    break
+                enc.stdin.write(work(start + k, buf))
+                written += 1
+                if written % 60 == 0:
+                    print(f"  {written}/{limit}  frames", flush=True)
+        finally:
+            finish()
+    else:
+        # 三级流水线：读解码 -> 线程池合成 -> 写编码。
+        q_in: queue.Queue = queue.Queue(maxsize=max(2, n_workers))
+        q_out: queue.Queue = queue.Queue(maxsize=max(2, n_workers))
+        reader_stop = threading.Event()
+
+        def reader():
+            try:
+                while not reader_stop.is_set():
+                    buf = dec.stdout.read(frame_bytes)
+                    if len(buf) < frame_bytes:
+                        break
+                    q_in.put(buf)
+            finally:
+                q_in.put(None)
+
+        def writer():
+            while True:
+                item = q_out.get()
+                if item is None:
+                    break
+                try:
+                    enc.stdin.write(item)
+                except Exception:
+                    break
+
+        rt = threading.Thread(target=reader, name="decode", daemon=True)
+        wt = threading.Thread(target=writer, name="encode", daemon=True)
+        pool = ThreadPoolExecutor(max_workers=max(1, n_workers))
+
+        try:
+            rt.start()
+            wt.start()
+            pending = []
+            submitted = 0
+            eof = False
+            while True:
+                if not eof:
+                    buf = q_in.get()
+                    if buf is None:
+                        eof = True
+                    elif submitted < limit:
+                        pending.append(pool.submit(work, start + submitted, buf))
+                        submitted += 1
+                    # submitted 达到 limit 后仍要把 q_in 读空，否则 reader 会堵住
+
+                while pending and (len(pending) >= n_workers * 2 or eof):
+                    fut = pending.pop(0)
+                    q_out.put(fut.result())
+                    written += 1
+                    if written % 60 == 0:
+                        print(f"  {written}/{limit}  frames", flush=True)
+
+                if eof and not pending:
+                    break
+                if submitted >= limit and not pending:
+                    break
+        finally:
+            reader_stop.set()
+            pool.shutdown(wait=False)
+            try:
+                q_out.put(None)
+            except Exception:
+                pass
+            finish()
 
     if written == 0:
         print("失败：没有写出任何帧", file=sys.stderr)
