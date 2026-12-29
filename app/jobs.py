@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""jobs —— 录制 / autozoom / 渲染的任务管理。
+
+设计约束（来自这台机器的实测）：
+- pip 不可用，所以界面不能引入任何第三方库；后端只用标准库 + 现有 tools/ 脚本。
+- 所有耗时操作都是 subprocess 调 tools/ 下的脚本，避免把 CLI 逻辑复制一遍。
+- http.server 是 ThreadingHTTPServer，所以任务在后台线程里跑，前端轮询状态。
+
+录制的手动停止：ssr_capture.py 不带 -t 时会阻塞读 stdin 一行，所以往子进程
+stdin 写一个换行就能让它优雅收尾（它内部会发 q 给 ffmpeg 并写完文件尾）。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+REC_DIR = ROOT / "recordings"
+PY = sys.executable
+
+FRAME_RE = re.compile(r"(\d+)/(\d+)\s+frames")
+
+
+def _list_projects() -> list[dict]:
+    """扫描 recordings/ 下的 .ssproj 目录。"""
+    out = []
+    if not REC_DIR.is_dir():
+        return out
+    for d in sorted(REC_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not d.is_dir() or d.suffix != ".ssproj":
+            continue
+        proj_json = d / "project.json"
+        if not proj_json.exists():
+            continue
+        try:
+            meta = json.loads(proj_json.read_text(encoding="utf-8"))
+            rec = meta["recordings"][0]
+        except Exception:
+            continue
+        media = d / "media" / rec["id"]
+        render = d / "render.mp4"
+        out.append({
+            "name": d.name,
+            "path": str(d),
+            "id": rec["id"],
+            "encoder": rec.get("encoder", "?"),
+            "frameCount": rec.get("frameCount", 0),
+            "durationUs": rec.get("durationUs", 0),
+            "eventCount": rec.get("eventCount", 0),
+            "createdUnix": rec.get("createdUnix") or meta.get("createdUnix", 0),
+            "hasZoom": (d / "zoom.json").exists(),
+            "hasRender": render.exists(),
+            "renderSize": render.stat().st_size if render.exists() else 0,
+            "videoReady": (media / "video.mkv").exists(),
+        })
+    return out
+
+
+class Task:
+    def __init__(self, kind: str, label: str, proj: str = ""):
+        self.kind = kind
+        self.label = label
+        self.proj = proj
+        self.proc: subprocess.Popen | None = None
+        self.log: list[str] = []
+        self.state = "idle"        # idle | running | done | error | stopped
+        self.progress = 0.0
+        self.done_frames = 0
+        self.total_frames = 0
+        self.error = ""
+        self.started = time.time()
+        self.ended = 0.0
+        self._lock = threading.Lock()
+
+    def push(self, line: str) -> None:
+        with self._lock:
+            self.log.append(line)
+            if len(self.log) > 400:
+                del self.log[:100]
+        m = FRAME_RE.search(line)
+        if m:
+            d, t = int(m.group(1)), int(m.group(2))
+            with self._lock:
+                self.done_frames, self.total_frames = d, t
+                self.progress = (d / t) if t else 0.0
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "kind": self.kind,
+                "label": self.label,
+                "proj": self.proj,
+                "state": self.state,
+                "progress": round(self.progress, 3),
+                "doneFrames": self.done_frames,
+                "totalFrames": self.total_frames,
+                "error": self.error,
+                "elapsed": round((self.ended or time.time()) - self.started, 1),
+                "logTail": self.log[-12:],
+            }
+
+
+class Manager:
+    """全局单任务：同一时刻只允许一个录制或渲染在跑。"""
+
+    def __init__(self) -> None:
+        self.task: Task | None = None
+        self._lock = threading.Lock()
+        self._stop_flag = threading.Event()
+
+    # -- 公共 -------------------------------------------------------------
+
+    def status(self) -> dict:
+        with self._lock:
+            t = self.task.snapshot() if self.task else None
+        return {"task": t, "projects": _list_projects()}
+
+    def busy(self) -> bool:
+        with self._lock:
+            return self.task is not None and self.task.state == "running"
+
+    # -- 录制 -------------------------------------------------------------
+
+    def start_record(self, display: int = 0, fps: int = 60, qp: int = 18,
+                     encoder: str = "auto", duration: float | None = None) -> Task:
+        if self.busy():
+            raise RuntimeError("已有任务在运行")
+        REC_DIR.mkdir(parents=True, exist_ok=True)
+        name = time.strftime("rec-%Y%m%d-%H%M%S") + ".ssproj"
+        out = REC_DIR / name
+
+        cmd = [PY, str(TOOLS / "ssr_capture.py"), "-o", str(out),
+               "-d", str(display), "--fps", str(fps), "--qp", str(qp),
+               "-e", encoder]
+        if duration:
+            cmd += ["-t", str(duration)]
+
+        task = Task("record", f"录制 {name}", str(out))
+        with self._lock:
+            self.task = task
+        threading.Thread(target=self._run, args=(task, cmd, True), daemon=True).start()
+        return task
+
+    def stop_record(self) -> None:
+        with self._lock:
+            t = self.task
+        if not t or not t.proc:
+            return
+        try:
+            if t.proc.stdin:
+                t.proc.stdin.write("\n")     # ssr_capture 读到一行就收尾
+                t.proc.stdin.flush()
+        except Exception:
+            pass
+
+    # -- autozoom / 渲染 ---------------------------------------------------
+
+    def autozoom(self, proj: str) -> Task:
+        if self.busy():
+            raise RuntimeError("已有任务在运行")
+        cmd = [PY, str(TOOLS / "autozoom.py"), proj]
+        task = Task("autozoom", f"自动缩放 {os.path.basename(proj)}", proj)
+        with self._lock:
+            self.task = task
+        threading.Thread(target=self._run, args=(task, cmd, False), daemon=True).start()
+        return task
+
+    def render(self, proj: str, padding: int | None = None, radius: int | None = None,
+               bg_from: str | None = None, bg_to: str | None = None,
+               canvas: str | None = None, jobs_: int = 1) -> Task:
+        if self.busy():
+            raise RuntimeError("已有任务在运行")
+        out = os.path.join(proj, "render.mp4")
+        cmd = [PY, str(TOOLS / "render.py"), proj, "--out", out]
+        if padding is not None:
+            cmd += ["--padding", str(padding)]
+        if radius is not None:
+            cmd += ["--radius", str(radius)]
+        if bg_from:
+            cmd += ["--bg-from", bg_from]
+        if bg_to:
+            cmd += ["--bg-to", bg_to]
+        if canvas:
+            cmd += ["--canvas", canvas]
+        if jobs_ and jobs_ > 1:
+            cmd += ["--jobs", str(jobs_)]
+
+        task = Task("render", f"渲染 {os.path.basename(proj)}", proj)
+        with self._lock:
+            self.task = task
+        threading.Thread(target=self._run, args=(task, cmd, False), daemon=True).start()
+        return task
+
+    # -- 执行 -------------------------------------------------------------
+
+    def _run(self, task: Task, cmd: list[str], interactive: bool) -> None:
+        task.state = "running"
+        task.log.append("$ " + " ".join(cmd))
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if interactive else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                cwd=str(ROOT),
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+            task.proc = proc
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.rstrip("\r\n")
+                if line:
+                    task.push(line)
+            rc = proc.wait()
+            if rc == 0:
+                task.state = "done"
+                task.progress = 1.0
+            else:
+                task.state = "error"
+                task.error = (task.log[-1] if task.log else "") + f" (exit {rc})"
+        except Exception as e:                      # noqa: BLE001
+            task.state = "error"
+            task.error = f"{type(e).__name__}: {e}"
+        finally:
+            task.ended = time.time()

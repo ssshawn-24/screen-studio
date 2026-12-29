@@ -6,10 +6,15 @@
 > 自动缩放、平滑光标、背景圆角、动态模糊全部在导出时由渲染器从这两样数据算出来。
 > 编辑只改参数，从不重新解码已有视频，所以反复调整零画质损失。
 
-当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅** —— 已能从 `.ssproj` 直接
-产出带背景/圆角/阴影/自动缩放的成片。P3–P5 见文末路线图。
+当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅、P3 编辑器 🚧** —— 已能从
+`.ssproj` 直接产出带背景/圆角/阴影/自动缩放的成片；浏览器版编辑器可录制/预览/缩放/出片，
+时间轴 scrub、焦点框拖拽、undo/redo 还在补。P4–P5 见文末路线图。
 
 一键跑通全链路：
+
+```bash
+python app/launcher.py                                  # 图形界面（浏览器版编辑器）
+```
 
 ```bash
 python tools/ssr_capture.py   -o out.ssproj -d 0 -t 10   # 录
@@ -43,6 +48,11 @@ python tools/verify_proj.py fixtures/demo.ssproj --strict
 ## 2. 目录结构
 
 ```
+app/
+  launcher.py  双击入口：起本地服务 + 自动开浏览器
+  server.py    仅标准库的 HTTP 服务（静态页 / JSON API / 支持 Range 的媒体流）
+  jobs.py      录制 / autozoom / 渲染的后台任务管理，前端轮询进度
+  web/index.html  单文件编辑器界面（零依赖，无构建步骤）
 crates/
   events/    光标与按键采集，定长二进制事件流（125Hz）
   capture/   ffmpeg 子进程编排、命令行构造、帧索引生成
@@ -184,7 +194,7 @@ target/release/ssr-record.exe --inspect out.ssproj
 | **P0** ✅ | 采集 + 事件 + 帧索引 + 项目格式 | 能录 1080p60 并校验回放 |
 | **P1** ✅ | 合成渲染：渐变背景 / 抗锯齿圆角 / 高斯阴影 / 缩放采样 + NVENC 导出 | 像素级校验通过（圆角外露背景、阴影压暗、视口不越界） |
 | **P2** ✅ | autozoom：兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧；`--selftest` 断言零过冲 | 合成场景 3 段、scale 顶到 2.00、无越界 |
-| P3 | Electron 编辑器：时间轴、拖拽焦点框、undo/redo、**GPU 预览** | scrub ≥ 30fps |
+| **P3** 🚧 | 编辑器：浏览器版界面（录制/预览/缩放/出片）已可用；时间轴 scrub、焦点框拖拽、undo/redo 补齐中。原生 Electron + GPU 预览未做 | scrub ≥ 30fps |
 | P4 | 音频双轨 + RNNoise + 4K 硬编导出 | 4K60 ≥ 0.8× 实时 |
 | P5 | 动态模糊、矢量光标重绘、背景库、崩溃恢复、签名安装包 | 可发给 10 个用户 |
 
