@@ -1,0 +1,13 @@
+[package]
+name = "ssr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ssr-record"
+path = "src/main.rs"
+
+[dependencies]
+ssr-events = { path = "../events" }
+ssr-capture = { path = "../capture" }

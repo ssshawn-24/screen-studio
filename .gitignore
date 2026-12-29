@@ -1,0 +1,25 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地产物
+*.ssproj/
+!fixtures/*.ssproj/
+_probe/
+*.mkv
+*.mp4
+!fixtures/**/*.mkv
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

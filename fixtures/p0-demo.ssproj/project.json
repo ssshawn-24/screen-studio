@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "createdUnix": 1798448030,
+  "recordings": [
+    {
+      "id": "r1798448018",
+      "source": {
+        "kind": "display",
+        "label": "display:0",
+        "virtualScreen": {
+          "x": 0,
+          "y": 0,
+          "w": 1920,
+          "h": 1080
+        },
+        "dpr": 1.0
+      },
+      "encoder": "hevc_nvenc",
+      "clock": "qpc",
+      "captureStartUs": 31683068428,
+      "videoT0Us": 31684095595,
+      "eventsT0Us": 31683449376,
+      "frameCount": 602,
+      "durationUs": 10399000,
+      "eventCount": 1369,
+      "media": {
+        "video": "media/r1798448018/video.mkv",
+        "index": "media/r1798448018/frames.idx",
+        "events": "media/r1798448018/events.bin"
+      }
+    }
+  ],
+  "settings": {
+    "padding": 96,
+    "radius": 24,
+    "background": {
+      "kind": "gradient",
+      "from": "#1a1a2e",
+      "to": "#0f3460",
+      "blur": 32
+    },
+    "shadow": {
+      "opacity": 0.35,
+      "blur": 48,
+      "y": 24
+    },
+    "cursor": {
+      "style": "auto",
+      "smooth": true,
+      "clickPulse": true
+    },
+    "motionBlur": false
+  }
+}

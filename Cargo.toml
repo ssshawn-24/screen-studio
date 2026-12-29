@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/events",
+    "crates/capture",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+# 本机当前无外网与 registry 缓存，因此所有 crate 保持零外部依赖。
+# WGC/Skia/napi-rs 等依赖在 P1 阶段引入，见 README 的"依赖解冻"说明。
