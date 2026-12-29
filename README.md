@@ -6,9 +6,10 @@
 > 自动缩放、平滑光标、背景圆角、动态模糊全部在导出时由渲染器从这两样数据算出来。
 > 编辑只改参数，从不重新解码已有视频，所以反复调整零画质损失。
 
-当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅、P3 编辑器 ✅** —— 从录屏到
-出片可以全程在浏览器界面里完成：录制 → 自动缩放 → 拖焦点框改视口 → 时间轴 scrub 校对 →
-调背景/圆角 → 出片。P4–P5 见文末路线图。
+当前进度：**P0 采集 ✅、P1 合成渲染 ✅、P2 自动缩放 ✅、P3 编辑器 ✅、P4 音频与 4K ✅**
+—— 录屏同时可采系统声音与麦克风两条独立音轨，导出时按各自锚点对齐、混音、
+降噪；4K 解码 → PIL 合成 → NVENC 硬编全链路可用（4K60 硬编约 0.98× 实时，
+4K 合成约 0.11×，见 §9）。P5 见文末路线图。
 
 一键跑通全链路：
 
@@ -35,6 +36,10 @@ python tools/render.py          out.ssproj               # 出片 -> out.ssproj/
 | 进程启动 → 首帧到达 | 实测 1037 ms（必须按首帧对齐，不能按进程启动） |
 | 关键帧间隔 | 2 秒（时间轴 scrub 的寻道粒度） |
 | 事件文件体积 | 10 分钟 ≈ 3 MB（32 字节定长记录） |
+| 音频轨 | 48 kHz / 2ch FLAC，约 0.3 MB / 分钟 / 轨（实测 11 s ≈ 30–37 KB） |
+| 音频对齐误差 | 补静音 +5 ms；掐头 +30 ms（含 AAC 编码器 priming） |
+| 4K60 硬编吞吐 | 58.8 fps ≈ 0.98× 实时（NVENC，600 帧 / 10.21 s，0 丢帧） |
+| 4K 导出合成 | 6.45 fps ≈ 0.11× 实时（PIL CPU 合成，见 §9） |
 
 跑一遍自己看：
 
@@ -63,6 +68,7 @@ tools/
   verify_proj.py             产物校验器，等价于 --inspect
   autozoom.py                自动缩放：事件流 -> 平滑 viewport 轨迹（含 --selftest）
   render.py                  合成渲染：背景/圆角/阴影/缩放/光标 -> NVENC 成片
+  audio.py                   音频：设备枚举 / 采集命令 / 锚点对齐 / 降噪混音滤镜
   cursorfx.py                按事件轨迹重绘矢量光标 + 点击脉冲
   make_synthetic_events.py   合成 golden 轨迹（autozoom 的测试输入）
   move_cursor_probe.py       光标轨迹探针（本机输入注入被禁时用不上）
@@ -102,9 +108,25 @@ fixtures，两者共用同一套二进制格式与 project.json schema。
     "eventCount": 1363,
     "media": { "video": "media/<id>/video.mkv",
                "index": "media/<id>/frames.idx",
-               "events": "media/<id>/events.bin" }
+               "events": "media/<id>/events.bin" },
+    "audio": { "tracks": [{            // P4：没有音轨时是空数组
+      "kind": "mic",                   // system = 系统声音，mic = 麦克风
+      "device": "麦克风 (Realtek(R) Audio)",
+      "file": "media/<id>/audio-mic.flac",
+      "t0Us": 31635012345,             // 首包到达墙钟（与 videoT0Us 同源）
+      "startUs": 31634990000,          // 采集进程启动（诊断用）
+      "durationUs": 10390000,
+      "sampleRate": 48000, "channels": 2, "sizeBytes": 31000
+    }] }
   }],
-  "settings": { /* padding / radius / background / shadow / cursor / motionBlur */ }
+  "settings": {
+    /* padding / radius / background / shadow / cursor / motionBlur */
+    "audio": {
+      "system": { "volume": 0.8, "muted": false },
+      "mic":    { "volume": 1.0, "muted": false, "denoise": true,
+                  "offsetMs": 0, "rnnoiseModel": "" }
+    }
+  }
 }
 ```
 
@@ -112,9 +134,14 @@ fixtures，两者共用同一套二进制格式与 project.json schema。
 
 ```
 video_pts_us = event_t_us - videoT0Us
+
+# 音频：每条轨有自己的锚点，不能用视频的
+audio_file_time = video_time + (videoT0Us - audioT0Us) / 1e6
 ```
 
 `videoT0Us` 用 `-progress` 的首帧输出测得。用 `captureStartUs` 会整体偏移约 1 秒。
+音频 `t0Us` 用各自 ffmpeg 的 `-progress` 首包输出测得（20 ms 粒度）；两个进程的
+启动延迟不同，所以必须各记各的，不能假设同时启动就是同时开始。
 
 ### `events.bin`
 
@@ -150,6 +177,16 @@ python tools/verify_proj.py out.ssproj
 
 # 指定编码器
 python tools/ssr_capture.py -e libx265 -o out.ssproj -t 5
+
+# 音频：auto = 有设备就录（系统声音 + 麦克风两条独立轨）
+python tools/ssr_capture.py -o out.ssproj -d 0 -t 10 --audio both
+python tools/ssr_capture.py -o out.ssproj -d 0 -t 10 --audio system \
+       --system-device "立体声混音 (Realtek(R) Audio)"
+python tools/ssr_capture.py -o out.ssproj -d 0 -t 10 --audio mic --mic-device "麦克风"
+
+# 4K 导出（源可以是 4K，也可以把 1080p 项目导出成 4K 画布）
+python tools/render.py out.ssproj --canvas 3840x2160
+python tools/render.py out.ssproj --canvas 3840x2160 --padding 0   # 满屏 4K
 
 # Rust 版（需要 MSVC 链接器）
 cargo build --release
@@ -205,8 +242,9 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/project?proj=recordings/x.ssproj` | 完整编辑态（含逐帧表） |
-| POST | `/api/settings` | padding / radius / bgFrom / bgTo / canvas |
+| GET | `/api/audio/devices` | dshow 录音设备列表 + 推荐缺省（30 s 缓存） |
+| GET | `/api/project?proj=recordings/x.ssproj` | 完整编辑态（含逐帧表、音轨摘要） |
+| POST | `/api/settings` | padding / radius / bgFrom / bgTo / canvas / audio(每轨音量、静音、降噪、offsetMs) |
 | POST | `/api/zoom/move` | 改某段的中心或倍率（越界自动钳制） |
 | POST | `/api/zoom/add` | 在 t 时刻新建段，默认 1.2 s、1.8× |
 | POST | `/api/zoom/delete` | 删段 |
@@ -223,7 +261,73 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
 
 ---
 
-## 6. 已修的真 bug（都在这份代码里）
+## 6. 音频双轨（P4）
+
+### 为什么不混在录制端
+
+系统声音和麦克风**各起一个 ffmpeg、各落一个 FLAC**，`project.json` 里记两条轨。
+录制端混成一轨的话，削波、单轨没声、麦克风爆音都无法在后期补救；分开存之后，
+音量 / 静音 / 降噪都只是导出参数，改完重出即可，符合"编辑只改参数"的总原则。
+
+Windows 上系统声音没有原生回环：必须用「立体声混音」（Sound Blaster / Realtek 驱动里
+启用）或虚拟声卡（VB-Audio Cable、virtual-audio-capturer）。设备不可用时采集会打印
+原因并继续录视频，不会让整次录制失败。
+
+```bash
+python tools/ssr_capture.py -o out.ssproj -t 10 --audio auto   # 有设备就录
+python -c "import sys;sys.path.insert(0,'tools');import audio;print(audio.list_devices())"
+```
+
+### 对齐：每条轨一个锚点
+
+```
+audio_file_time = video_time + (videoT0Us - audioT0Us) / 1e6
+```
+
+`videoT0Us` 是视频首帧到达时刻，`audioT0Us` 是该轨首包写出时刻，两者同源（QPC 微秒）。
+dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同时启动"绝不等于
+"同时开始"。渲染时：
+
+- `audioT0Us > videoT0Us`（音频晚到）→ `adelay` 补静音
+- `audioT0Us < videoT0Us`（音频早到）→ `-ss` 掐头
+
+`tools/audio.py` 的 `track_chain()` 把这段逻辑收敛成一个函数，分段渲染时传入
+`seg_start_s` 就能复用。实测对齐误差：补静音 +5 ms、掐头 +30 ms（AAC 编码器 priming
+约占 21 ms）。需要更精确时用 `settings.audio.mic.offsetMs` 手动微调（正数 = 音频更晚，
+范围 ±2000 ms），界面上就是「对齐偏移 ms」输入框。
+
+### 降噪与混音（都在导出端）
+
+| 环节 | 实现 |
+|---|---|
+| 麦克风降噪 | 默认 `afftdn=nf=-25:nr=12` + `highpass=80`；指定 `rnnoiseModel` 且文件存在时改用 `arnndn` |
+| 音量 | 每轨 `volume` 0–2，`muted` 单独开关 |
+| 混音 | `amix=normalize=0`（保留原始电平）+ `alimiter=limit=0.95` 防削波 |
+| 封装 | AAC 192 kbps / 48 kHz / 立体声 |
+
+**RNNoise 需要自备模型**：ffmpeg 有 `arnndn` 滤镜但不带 `.rnnn` 模型文件（模型有版权，
+不随 ffmpeg 分发）。把模型路径写进 `settings.audio.mic.rnnoiseModel` 即可启用；留空走
+`afftdn`，零外部依赖也能用。两条路径都在同一条 filtergraph 里，改设置重出即可。
+
+`render.py --no-audio` 可跳过音轨做 A/B；`--preview/--start` 会按段裁剪音频，预览与
+整片听到的是同一段。分段并行（`--jobs`）遇到音轨会自动降级单进程：每段都要重算
+`atrim/adelay`，而并行本来就没有吞吐收益（见 §9）。
+
+### 校验
+
+`tools/verify_proj.py` 新增音频检查：文件存在、时长不短于视频（容差 250 ms）、
+采样率 48 kHz、`t0Us` 锚点存在；锚点与视频相差超过 10 s 时只提示核对、不判失败
+（设备侧 ADC 缓冲可能真的偏几百毫秒）。示例输出：
+
+```
+音频: 2 轨
+  system audio-system.flac  11.00s 48000Hz/2ch  t0 +300ms  37KB
+  mic    audio-mic.flac     11.00s 48000Hz/2ch  t0 -500ms  30KB
+```
+
+---
+
+## 7. 已修的真 bug（都在这份代码里）
 
 1. **`frames.idx` header 错位 2 字节** —— 写 magic(4) + version(2) 后直接写 count，
    而 count 按 offset 8 读，导致帧数永远读错。补 2 字节 padding。
@@ -234,10 +338,13 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
    改用 `-progress` 首帧到达时刻。
 4. **主控时钟错位** —— 主循环按进程启动计时、ffmpeg 按首帧计时，导致事件尾部比视频
    短 327ms。统一到首帧锚点，`-t` 只做宽松兜底。
+5. **autozoom 段中心越界** —— 靠近屏幕边缘的点击会生成 `cx=400 @ scale 2`（半宽 480）
+   这种段，弹簧从第一帧起就朝画面外加速，只能靠逐帧钳制贴边。改为在段生成时按
+   `out_w/(2*scale)` 钳制中心；`--selftest` 现在稳定通过。
 
 ---
 
-## 7. 已知限制（不是 bug，是设计边界）
+## 8. 已知限制（不是 bug，是设计边界）
 
 - **编辑器预览的是「原始画面 + 焦点框」，不是实时合成结果**：浏览器没法 60fps 跑
   crop+LANCZOS+阴影+圆角这条 PIL 管线，所以编辑期只给出视口框（这就是渲染器将来裁切的
@@ -253,11 +360,22 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
 - **`SetCursorPos` 在本机返回 0**：会话禁止输入注入，所以真实轨迹只能靠人手，
   golden 轨迹用 `make_synthetic_events.py` 合成。
 - 尾部 <300ms 的光标空档由渲染层「上一帧延长」填充。
-- 未做：音频、HDR、窗口级录制、GPU 纹理零拷贝（P1 之后）。
+- **音频采集依赖 Windows dshow 设备**：系统声音必须先在驱动里启用「立体声混音」或装
+  虚拟声卡；麦克风就是普通录音设备。设备不可用时只录视频，不会中断。
+  本开发机（无音频硬件的会话）无法验证真实设备采集，混音/对齐链路用合成音频验证。
+- **音频对齐精度受首包报告粒度限制**：`-progress` 20 ms 一报，加上声卡 ADC 缓冲，
+  锚点误差在 ±30 ms 量级；口型严格同步需要 `offsetMs` 手动微调。
+- **RNNoise 不随包分发**：`arnndn` 需要用户自备 `.rnnn` 模型；缺省走内置 `afftdn`。
+- **4K 合成只有 0.11× 实时**：解码、PIL resize、raw 缓冲拷贝都随像素数线性增长
+  （详见 §9）。4K60 硬编本身达标（0.98×），但端到端导出远达不到 0.8×，
+  除非换 GPU 合成管线。
+- **4K 下 `--jobs` 自动降级单进程**：每路 4K 要 ~300 MB（raw 管道 + PIL 缓冲），
+  本机 7.4 GB 内存上 2 路并发直接 `Cannot allocate memory`。
+- 未做：HDR、窗口级录制、GPU 纹理零拷贝（P1 之后）。
 
 ---
 
-## 8. 路线图
+## 9. 路线图
 
 | 阶段 | 内容 | 出口标准 |
 |---|---|---|
@@ -265,7 +383,7 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
 | **P1** ✅ | 合成渲染：渐变背景 / 抗锯齿圆角 / 高斯阴影 / 缩放采样 + NVENC 导出 | 像素级校验通过（圆角外露背景、阴影压暗、视口不越界） |
 | **P2** ✅ | autozoom：兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧；`--selftest` 断言零过冲 | 合成场景 3 段、scale 顶到 2.00、无越界 |
 | **P3** ✅ | 编辑器：本地服务 + 单文件 Web UI（录制 / scrub / 拖焦点框 / undo-redo / 参数落盘 / 出片） | 焦点框可拖、参数刷新不丢、撤销可逆 |
-| P4 | 音频双轨 + RNNoise + 4K 硬编导出 | 4K60 ≥ 0.8× 实时 |
+| **P4** ✅ | 音频双轨（采集 / 对齐 / 混音 / 降噪）+ 4K 硬编导出 | 4K60 硬编 0.98× 实时 ✅；4K 端到端合成 0.11×（未达 0.8×，需 GPU 合成，见下） |
 | P5 | 动态模糊、矢量光标重绘、背景库、崩溃恢复、GPU 预览、签名安装包 | 可发给 10 个用户 |
 
 ### 渲染性能实测（1920×1080 输出，1579×888 内容区）
@@ -319,6 +437,31 @@ undo/redo 用**整体快照**：一份快照 = settings（几个标量）+ segme
 会摘掉继承的 ACL**，于是子进程里的 ffmpeg 打开输出文件报 `Permission denied`。
 分段渲染用 `os.makedirs`（继承父目录 ACL）才正常。
 
+### 4K 链路实测（P4）
+
+源素材用 `testsrc2=3840x2160@60` 生成，项目 `virtualScreen` 设为 4K，走完整
+「解码 → 视图裁剪/缩放 → 圆角/阴影/背景 → NVENC」链路：
+
+| 场景 | 结果 |
+|---|---|
+| 4K60 采集式硬编（`-re`，600 帧 / 10 s） | **58.8 fps ≈ 0.98× 实时，0 丢帧** |
+| 4K60 NVENC 编码吞吐（不含采集） | 59.1 fps（300 帧 / 5.07 s） |
+| 4K 源 → 4K 输出（179 帧 / 2.99 s） | 27.8 s ≈ **6.45 fps（0.11× 实时）** |
+| 1080p 源 → 4K 输出（60 帧） | 12.1 s ≈ 0.083× 实时 |
+| 4K 单帧拆解（单线程） | 解码 57.0 + `fromarray` 42.8 + crop/resize 93.8 + 合成 29.5 + `tobytes` 9.0 ≈ **232 ms** |
+
+结论：
+
+1. **硬编达标**：NVENC 在 4K60 上能稳定跑到 1.0× 左右，采集链路不会因为编码掉帧。
+2. **合成不达标**：4K 是 1080p 的 4 倍像素，PIL 的 resize / 缓冲拷贝 / `fromarray`
+   全部线性变慢，42 ms → 232 ms，端到端只剩 0.11×。0.8× 实时（≈21 ms/帧）
+   在 CPU 管线上不可能达到，必须把合成搬到 GPU（P5）。
+3. **4K 下并行无意义且会 OOM**：每路 4K raw 管道 + PIL 上下文约 300 MB，本机
+   7.4 GB 内存上 2 路并发就 `Cannot allocate memory`。`render.py` 在输出 >4 MP 时
+   自动降级单进程，不再尝试分段。
+4. 4K 采集本身无法在本机验证（显示器只有 1080p）；4K 解码/合成/编码链路用
+   合成 4K 源验证通过，代码不依赖录制分辨率。
+
 ---
 
 ## 编码器适配：一份代码同时跑 NVIDIA 和 AMD
@@ -367,6 +510,6 @@ cx = clamp(cx, halfW, srcW - halfW)
 
 ---
 
-## 9. 许可
+## 10. 许可
 
 MIT

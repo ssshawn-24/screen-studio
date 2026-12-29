@@ -10,6 +10,8 @@ MinGW，且无法联网安装），Rust 代码只能 `cargo check` 通过而无�
 用法：
     python tools/ssr_capture.py -o out.ssproj -d 0 -t 10
     python tools/ssr_capture.py -o out.ssproj -d 0          # 回车停止
+    python tools/ssr_capture.py -o out.ssproj -t 10 --audio both
+    python tools/ssr_capture.py -o out.ssproj -t 10 --audio mic --mic-device "麦克风"
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import threading
 import time
 from ctypes import wintypes
 
+import audio
 import encoders
 
 # --------------------------------------------------------------------------
@@ -279,6 +282,149 @@ def write_index(path: str, frames: list[tuple[int, int, bool]]) -> None:
 
 
 # --------------------------------------------------------------------------
+# 音频采集（P4）
+# --------------------------------------------------------------------------
+
+
+def resolve_audio_tracks(mode: str, system_device: str | None,
+                         mic_device: str | None, ffmpeg: str) -> list[tuple[str, str]]:
+    """把 --audio / --*-device 解析成 [(kind, device)]。
+
+    auto 的语义：有设备就按启发式选一轨或两轨，没设备就静默跳过（不能因为
+    这台机器没有麦克风就让视频也录不成——本机就是这种环境）。
+    """
+    if mode == "none":
+        return []
+    devices = audio.list_devices(ffmpeg)
+    if not devices:
+        if mode in ("system", "mic", "both"):
+            print("音频: 未发现 dshow 录音设备（系统声音需要“立体声混音”或虚拟声卡）",
+                  file=sys.stderr)
+        else:
+            print("音频: 未发现录音设备，本次只录视频")
+        return []
+
+    defaults = audio.pick_defaults(devices)
+    out: list[tuple[str, str]] = []
+
+    if mode in ("system", "both", "auto"):
+        dev = system_device or defaults["system"]
+        if dev:
+            out.append(("system", dev))
+        elif mode == "system":
+            print("音频: 没有可用的系统声音设备（需要“立体声混音”或虚拟声卡），已跳过",
+                  file=sys.stderr)
+
+    if mode in ("mic", "both", "auto"):
+        dev = mic_device or defaults["mic"]
+        if dev:
+            out.append(("mic", dev))
+        elif mode == "mic":
+            print("音频: 没有可用的麦克风设备，已跳过", file=sys.stderr)
+
+    # 同一设备录两轨既浪费又在独占模式下会失败：只保留第一轨
+    seen: set[str] = set()
+    uniq = []
+    for kind, dev in out:
+        if dev in seen:
+            print(f"音频: {audio.label(kind)}与前一轨是同一设备（{dev}），已忽略",
+                  file=sys.stderr)
+            continue
+        seen.add(dev)
+        uniq.append((kind, dev))
+    if uniq:
+        print("音频设备: " + "；".join(f"{audio.label(k)}={d}" for k, d in uniq))
+    return uniq
+
+
+class AudioCapture:
+    """一条音轨：后台 ffmpeg 进程 + 首包到达时刻（t0 锚点）。
+
+    首包时刻用 -progress 的 out_time_us 触发，粒度 20ms（见 audio.capture_cmd）。
+    这只是"第一个采样被写出的墙钟"，不含声卡自身的 ADC 缓冲延迟；需要更精确时
+    用设置里的 offsetMs 手动微调。
+    """
+
+    def __init__(self, kind: str, device: str, path: str, ffmpeg: str):
+        self.kind = kind
+        self.device = device
+        self.path = path
+        self.ffmpeg = ffmpeg
+        self.proc: subprocess.Popen | None = None
+        self.start_us = 0
+        self.t0_us: int | None = None
+        self.error = ""
+        self._ready = threading.Event()
+
+    def start(self) -> None:
+        """只启动进程，不等待首包：设备打开慢时不能拖住光标采样。"""
+        self.start_us = now_us()
+        self.proc = subprocess.Popen(
+            audio.capture_cmd(self.device, self.path, self.ffmpeg),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        threading.Thread(target=self._read_progress, name=f"audio-{self.kind}",
+                         daemon=True).start()
+
+    def wait_ready(self, timeout: float = 3.0) -> bool:
+        """设备打不开时 ffmpeg 会立刻退出；超时还拿不到首包就按"慢设备"兜底。"""
+        self._ready.wait(timeout)
+        if self.proc.poll() is not None:
+            self.error = self._read_err() or f"ffmpeg 退出码 {self.proc.returncode}"
+            print(f"音频: {audio.label(self.kind)} 打开失败：{self.error.splitlines()[-1]}",
+                  file=sys.stderr)
+            return False
+        if self.t0_us is None:
+            self.t0_us = self.start_us
+            print(f"音频: {audio.label(self.kind)} 未收到首包，t0 按进程启动时刻粗估",
+                  file=sys.stderr)
+        return True
+
+    def _read_progress(self) -> None:
+        try:
+            assert self.proc is not None and self.proc.stdout is not None
+            for raw in self.proc.stdout:
+                if self.t0_us is not None:
+                    continue
+                line = raw.decode("ascii", "replace").strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        if int(line.split("=", 1)[1]) > 0:
+                            self.t0_us = now_us()
+                    except ValueError:
+                        pass
+        finally:
+            self._ready.set()
+
+    def _read_err(self) -> str:
+        try:
+            assert self.proc is not None and self.proc.stderr is not None
+            return self.proc.stderr.read().decode("utf-8", "replace").strip()
+        except Exception:
+            return ""
+
+    def stop(self) -> None:
+        if not self.proc:
+            return
+        if self.proc.poll() is None:
+            try:
+                if self.proc.stdin:
+                    self.proc.stdin.write(b"q")
+                    self.proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        err = self._read_err()
+        if err and not self.error:
+            self.error = err.splitlines()[-1]
+
+
+# --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
 
@@ -296,6 +442,12 @@ def main() -> int:
     ap.add_argument("--ffmpeg", default="ffmpeg")
     ap.add_argument("--ffprobe", default="ffprobe")
     ap.add_argument("--no-events", action="store_true")
+    ap.add_argument("--audio", default="auto",
+                    choices=["auto", "none", "system", "mic", "both"],
+                    help="auto = 有设备就录（本机无设备时自动跳过）")
+    ap.add_argument("--system-device", default=None,
+                    help="dshow 录音设备名；缺省按名字猜“立体声混音/虚拟声卡”")
+    ap.add_argument("--mic-device", default=None, help="dshow 麦克风设备名")
     args = ap.parse_args()
 
     enable_dpi_awareness()
@@ -348,6 +500,17 @@ def main() -> int:
     )
     prog_thread.start()
 
+    # 音频进程与视频并行启动。谁先出第一帧不确定，所以每条音轨单独记 t0 锚点，
+    # 渲染时按 (audioT0 - videoT0) 补静音或掐头，而不是假设"同时启动 = 同时开始"。
+    # 先只 start，不阻塞等待：光标采样必须在视频首帧之前就开始。
+    audio_caps: list[AudioCapture] = []
+    for kind, device in resolve_audio_tracks(args.audio, args.system_device,
+                                             args.mic_device, args.ffmpeg):
+        cap = AudioCapture(kind, device, os.path.join(media, f"audio-{kind}.flac"),
+                           args.ffmpeg)
+        cap.start()
+        audio_caps.append(cap)
+
     sink: EventSink | None = None
     samplers: list[Sampler] = []
     if not args.no_events:
@@ -368,6 +531,19 @@ def main() -> int:
         samplers.append(Sampler(60, poll_buttons, "buttons"))
         for s in samplers:
             s.start()
+
+    # 采样线程已经在跑，这里才等音频首包（最多 3 秒）；失败的轨直接丢掉，
+    # 连同可能的半截文件——渲染端只认 project.json 里的 tracks 列表。
+    alive: list[AudioCapture] = []
+    for cap in audio_caps:
+        if cap.wait_ready(3.0):
+            alive.append(cap)
+        elif os.path.exists(cap.path):
+            try:
+                os.remove(cap.path)
+            except OSError:
+                pass
+    audio_caps = alive
 
     if args.seconds:
         # 以首帧到达时刻为原点计时：进程启动还差着 ~1-2s 的冷启动
@@ -402,6 +578,8 @@ def main() -> int:
 
     for s in samplers:
         s.stop()
+    for cap in audio_caps:
+        cap.stop()
     if sink:
         sink.close()
 
@@ -418,6 +596,28 @@ def main() -> int:
     ev_path = os.path.join(media, "events.bin")
     if sink and os.path.exists(ev_path):
         ev_count = (os.path.getsize(ev_path) - EV_HEADER.size) // EV_REC.size
+
+    # 音频元数据：每条轨记自己的 t0 锚点、实测时长、采样规格。
+    # 渲染端只认 t0Us 与 videoT0Us 的差值，不关心采集进程谁先启动。
+    audio_tracks: list[dict] = []
+    for cap in audio_caps:
+        if not os.path.exists(cap.path) or os.path.getsize(cap.path) == 0:
+            continue
+        info = audio.probe(cap.path, args.ffprobe)
+        if (info.get("durationUs") or 0) < 100_000:
+            print(f"音频: {audio.label(cap.kind)} 实际时长不足 100ms，已丢弃", file=sys.stderr)
+            continue
+        audio_tracks.append({
+            "kind": cap.kind,
+            "device": cap.device,
+            "file": f"media/{rid}/{os.path.basename(cap.path)}",
+            "t0Us": cap.t0_us,
+            "startUs": cap.start_us,
+            "durationUs": info.get("durationUs", 0),
+            "sampleRate": info.get("sampleRate", 0),
+            "channels": info.get("channels", 0),
+            "sizeBytes": os.path.getsize(cap.path),
+        })
 
     proj = {
         "schemaVersion": 1,
@@ -438,6 +638,7 @@ def main() -> int:
             "frameCount": len(frames),
             "durationUs": dur_us,
             "eventCount": ev_count,
+            "audio": {"tracks": audio_tracks},
             "media": {
                 "video": f"media/{rid}/video.mkv",
                 "index": f"media/{rid}/frames.idx",
@@ -451,6 +652,11 @@ def main() -> int:
             "shadow": {"opacity": 0.35, "blur": 48, "y": 24},
             "cursor": {"style": "auto", "smooth": True, "clickPulse": True},
             "motionBlur": False,
+            "audio": {
+                "system": {"volume": 0.8, "muted": False},
+                "mic": {"volume": 1.0, "muted": False, "denoise": True,
+                        "offsetMs": 0, "rnnoiseModel": ""},
+            },
         },
     }
     with open(os.path.join(root, "project.json"), "w", encoding="utf-8") as f:
@@ -468,6 +674,14 @@ def main() -> int:
     print("  帧数   %d  (%.2f s, %.2f fps 实际)"
           % (len(frames), dur_us / 1e6, len(frames) / max(dur_us / 1e6, 1e-6)))
     print("  事件   %d 条（%d 字节）" % (ev_count, os.path.getsize(ev_path) if ev_count else 0))
+    if audio_tracks:
+        for tr in audio_tracks:
+            print("  音频   %-4s %s  %.2fs  %d Hz/%dch  t0 %+.0f ms"
+                  % (tr["kind"], os.path.basename(tr["file"]), tr["durationUs"] / 1e6,
+                     tr["sampleRate"], tr["channels"],
+                     (tr["t0Us"] - video_t0_box[0]) / 1000.0 if video_t0_box[0] else 0.0))
+    else:
+        print("  音频   无")
     try:
         winmm.timeEndPeriod(1)
     except Exception:

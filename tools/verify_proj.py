@@ -6,6 +6,7 @@
   2. 事件流：光标采样率稳定性、按键事件、缺口记录
   3. 光标轨迹质量：速度分布、停顿段检测 —— 这是 autozoom 第 1 步的输入
   4. 时间对齐：视频时间跨度 vs 事件时间跨度
+  5. 音频轨：文件存在、时长不短于视频、48 kHz、t0 锚点存在
 
 用法：
     python tools/verify_proj.py out.ssproj
@@ -20,6 +21,8 @@ import os
 import statistics
 import struct
 import sys
+
+import audio
 
 EV_MAGIC = 0x53535201
 EV_HEADER = struct.Struct("<IHHqiiII")
@@ -175,6 +178,37 @@ def analyze(path: str, strict: bool) -> int:
         # 声明值 vs 实际值
         if rec.get("frameCount") not in (None, len(frames)):
             fails.append(f"{rid}: project.json frameCount={rec['frameCount']} 与实际 {len(frames)} 不符")
+
+        # ---- 音频（P4）----
+        # 校验三件事：文件真的在、时长不比视频短、采样规格与锚点合理。
+        # 音频比视频长是正常的（采集进程晚停），渲染端会 atrim。
+        atracks = (rec.get("audio") or {}).get("tracks") or []
+        print(f"  音频: {len(atracks)} 轨")
+        for tr in atracks:
+            kind = tr.get("kind", "?")
+            rel = tr.get("file") or ""
+            ap = os.path.join(path, rel)
+            if not rel or not os.path.exists(ap):
+                fails.append(f"{rid}: 音频轨 {kind} 文件缺失 ({rel or '未记录'})")
+                continue
+            info = audio.probe(ap)
+            adur = info.get("durationUs") or tr.get("durationUs") or 0
+            sr = info.get("sampleRate") or tr.get("sampleRate") or 0
+            ch = info.get("channels") or tr.get("channels") or 0
+            t0 = tr.get("t0Us")
+            vt0 = rec.get("videoT0Us")
+            off_ms = (t0 - vt0) / 1000.0 if (t0 and vt0) else 0.0
+            print(f"    {kind:<6} {os.path.basename(ap):<18} {adur/1e6:.2f}s "
+                  f"{sr}Hz/{ch}ch  t0 {off_ms:+.0f}ms  {os.path.getsize(ap)/1024:.0f}KB")
+            if adur < dur_us - 250_000:
+                fails.append(f"{rid}: 音频轨 {kind} 比视频短 "
+                             f"{(dur_us - adur)/1000:.0f}ms（>250ms）")
+            if sr != audio.SAMPLE_RATE:
+                fails.append(f"{rid}: 音频轨 {kind} 采样率 {sr} != {audio.SAMPLE_RATE}")
+            if not t0:
+                fails.append(f"{rid}: 音频轨 {kind} 缺 t0Us 锚点，无法对齐")
+            elif abs(off_ms) > 10_000:
+                print(f"        注: t0 与视频相差 {off_ms/1000:+.1f}s，超出经验范围，建议核对")
 
         # ---- 事件 ----
         evp = os.path.join(media, "events.bin")

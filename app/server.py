@@ -12,6 +12,8 @@ import mimetypes
 import os
 import posixpath
 import re
+import sys
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,9 +23,25 @@ from jobs import Manager, _list_projects
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
+if str(ROOT / "tools") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tools"))
+
+import audio as audio_util  # noqa: E402
 
 MGR = Manager()
 EDITOR = Editor()
+
+# 设备枚举要起一个 ffmpeg（约 200ms），前端只在打开录制区时问一次，缓存 30s
+_DEV_CACHE: dict = {"at": 0.0, "devices": []}
+
+
+def _audio_devices() -> dict:
+    now = time.time()
+    if now - _DEV_CACHE["at"] > 30.0:
+        _DEV_CACHE["devices"] = audio_util.list_devices()
+        _DEV_CACHE["at"] = now
+    devices = _DEV_CACHE["devices"]
+    return {"devices": devices, "defaults": audio_util.pick_defaults(devices)}
 
 
 def _proj_dir(rel: str) -> Path | None:
@@ -165,6 +183,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(MGR.status())
         if p == "/api/projects":
             return self._send_json({"projects": _list_projects()})
+        if p == "/api/audio/devices":
+            return self._send_json(_audio_devices())
         if p == "/api/project":
             return self._get_project()
         return self._404()
@@ -202,6 +222,8 @@ class Handler(BaseHTTPRequestHandler):
                     qp=int(body.get("qp", 18)),
                     encoder=body.get("encoder", "auto"),
                     duration=float(body["duration"]) if body.get("duration") else None,
+                    system_device=body.get("systemDevice") or None,
+                    mic_device=body.get("micDevice") or None,
                 )
                 return self._send_json({"ok": True, "task": t.snapshot()})
             if p == "/api/record/stop":

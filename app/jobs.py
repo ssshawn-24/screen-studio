@@ -48,6 +48,7 @@ def _list_projects() -> list[dict]:
         media = d / "media" / rec["id"]
         render = d / "render.mp4"
         zoom = d / "zoom.json"
+        audio_tracks = (rec.get("audio") or {}).get("tracks") or []
         # 成片是否过期：编译期输入（设置/缩放轨迹）比 render.mp4 新，说明改了参数没重出
         stale = False
         if render.exists():
@@ -67,6 +68,8 @@ def _list_projects() -> list[dict]:
             "renderStale": stale,
             "renderSize": render.stat().st_size if render.exists() else 0,
             "videoReady": (media / "video.mkv").exists(),
+            "audioTracks": len(audio_tracks),
+            "audioKinds": [t.get("kind", "") for t in audio_tracks],
         })
     return out
 
@@ -137,7 +140,9 @@ class Manager:
     # -- 录制 -------------------------------------------------------------
 
     def start_record(self, display: int = 0, fps: int = 60, qp: int = 18,
-                     encoder: str = "auto", duration: float | None = None) -> Task:
+                     encoder: str = "auto", duration: float | None = None,
+                     system_device: str | None = None,
+                     mic_device: str | None = None) -> Task:
         if self.busy():
             raise RuntimeError("已有任务在运行")
         REC_DIR.mkdir(parents=True, exist_ok=True)
@@ -147,6 +152,21 @@ class Manager:
         cmd = [PY, str(TOOLS / "ssr_capture.py"), "-o", str(out),
                "-d", str(display), "--fps", str(fps), "--qp", str(qp),
                "-e", encoder]
+        # 两条轨各自指定设备；都没选就不录音频（--audio none），避免在无设备的机器上
+        # 每次录制都跑一遍设备枚举。
+        if system_device and mic_device:
+            mode = "both"
+        elif system_device:
+            mode = "system"
+        elif mic_device:
+            mode = "mic"
+        else:
+            mode = "none"
+        cmd += ["--audio", mode]
+        if system_device:
+            cmd += ["--system-device", system_device]
+        if mic_device:
+            cmd += ["--mic-device", mic_device]
         if duration:
             cmd += ["-t", str(duration)]
 

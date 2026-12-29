@@ -6,6 +6,7 @@
         -> 逐帧：按 zoom.json 取 viewport -> crop + 重采样
         -> 画光标与点击脉冲 -> 圆角 alpha 合成 -> 渐变背景
     -> ffmpeg 编码 (NVENC)
+    -> 有音轨时：按各自 t0 锚点 atrim/adelay -> 音量/降噪 -> amix -> AAC
 
 性能设计（这里是本文件的核心，不是附注）：
   1. **背景 + 阴影一次性烘焙**：阴影只依赖固定的圆角形状，与内容无关，
@@ -38,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+import audio
 import cursorfx
 import encoders
 
@@ -307,6 +309,7 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1,
                     help="分段并行进程数：每段独立解码/合成/编码后拼接")
     ap.add_argument("--no-cursor", action="store_true", help="不重绘光标，用于 A/B 对比")
+    ap.add_argument("--no-audio", action="store_true", help="忽略音轨，只出画面")
     ap.add_argument("--legacy", action="store_true", help="旧合成路径，A/B 对比用")
     ap.add_argument("--threads", type=int, default=0,
                     help="合成线程数，0 = min(4, cpu)。线程受 GIL 限制，通常不如 --jobs")
@@ -355,17 +358,17 @@ def main() -> int:
     ox = (cw0 - content_w) // 2
     oy = (ch0 - content_h) // 2
 
-    bg = make_background(cw0, ch0, bg_from, bg_to).convert("RGBA")
-    mask = make_round_mask(content_w, content_h, radius)
-    margin = 64
-    shadow = make_shadow(mask, margin, max(12, radius * 2), 0.45)
-    sh_dy = 24
-    ctx = ComposeCtx(cw0, ch0, content_w, content_h, ox, oy, radius,
-                     bg, shadow, margin, sh_dy, mask)
-
     frames = zoom["frames"]
     video = os.path.join(media, "video.mkv")
     out = a.out or os.path.join(a.proj, "render.mp4")
+
+    # 音频轨：录制端每条轨一个文件 + 自己的 t0 锚点（见 tools/audio.py）。
+    # 混音在导出端做，改音量/静音/降噪只需要重出，不损失原始录音。
+    audio_tracks: list[dict] = []
+    if not a.no_audio:
+        audio_tracks = [t for t in ((rec.get("audio") or {}).get("tracks") or [])
+                        if t.get("file")]
+    audio_cfg = settings.get("audio") or {}
 
     enc_name = a.encoder
     if enc_name == "auto":
@@ -373,7 +376,24 @@ def main() -> int:
 
     # 只有「从头渲染整片」才走分段并行；带 --start/--preview 的是子任务本身
     if a.jobs > 1 and a.start == 0 and a.preview == 0 and not a.legacy:
-        return run_parallel(a, len(frames), out, enc_name)
+        if audio_tracks:
+            # 每段都要重算 atrim/adelay，且 README 已实测并行在这台机器上无收益
+            print("音频: 分段并行需要按段重算音频裁剪，且并行实测无收益，降级为单进程")
+        elif cw0 * ch0 > 4_000_000:
+            # 实测：4K 每路要 ~300MB（4K raw 管道 + PIL 缓冲），2 路并发即
+            # "Cannot allocate memory"。4K 一律单进程，反正并行也没有吞吐收益。
+            print("分段并行: 4K 输出单路约 300MB，2 路并发实测 OOM，降级为单进程")
+        else:
+            return run_parallel(a, len(frames), out, enc_name)
+
+    # 素材只算一次。放在并行分支之后：分段并行时父进程不合成，没必要为 4K
+    # 先烘一张 33MB 的背景+阴影。ctx 由各工作线程各自持有（见 get_ctx），
+    # 这里再建一份只会白占 ~100MB（4K 时）。
+    bg = make_background(cw0, ch0, bg_from, bg_to).convert("RGBA")
+    mask = make_round_mask(content_w, content_h, radius)
+    margin = 64
+    shadow = make_shadow(mask, margin, max(12, radius * 2), 0.45)
+    sh_dy = 24
 
     track, clicks = [], []
     if not a.no_cursor:
@@ -395,14 +415,6 @@ def main() -> int:
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            bufsize=content_w * 4 * 4)
 
-    enc_cmd = [a.ffmpeg, "-y", "-v", "error",
-               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cw0}x{ch0}", "-r", str(FPS),
-               "-i", "-", "-vf", "format=yuv420p"]
-    enc_cmd += encoders.encoder_args(enc_name, qp=a.qp, mode="render")
-    enc_cmd += ["-g", "120", out]
-    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                           bufsize=content_w * 4 * 4)
-
     frame_bytes = src_w * src_h * 3
     total = len(frames)
     start = max(0, min(a.start, max(0, total - 1)))
@@ -410,10 +422,38 @@ def main() -> int:
     limit = max(0, min(limit, total - start))
     written = 0
 
+    # 音频：视频 rawvideo 固定是输入 0，音轨从输入 1 开始；两个 filter 图不能混用
+    # -vf，所以有音频时把 format=yuv420p 也搬进 filter_complex。
+    seg_start_s = start / FPS
+    seg_dur_s = limit / FPS
+    a_inputs, a_filter, a_count = audio.build_mix(
+        audio_tracks, a.proj, rec.get("videoT0Us") or rec.get("captureStartUs") or 0,
+        seg_start_s, seg_dur_s, audio_cfg)
+
+    enc_cmd = [a.ffmpeg, "-y", "-v", "error",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{cw0}x{ch0}", "-r", str(FPS),
+               "-i", "-"]
+    enc_cmd += a_inputs          # 所有输入必须在 encoder 参数之前：ffmpeg 的选项是位置相关的
+    enc_cmd += encoders.encoder_args(enc_name, qp=a.qp, mode="render")
+    if a_count:
+        enc_cmd += ["-filter_complex", f"[0:v]format=yuv420p[vout];{a_filter}",
+                    "-map", "[vout]", "-map", "[aout]",
+                    "-c:a", "aac", "-b:a", audio.AAC_BITRATE,
+                    "-ar", str(audio.SAMPLE_RATE), "-ac", str(audio.CHANNELS)]
+    else:
+        enc_cmd += ["-vf", "format=yuv420p"]
+    enc_cmd += ["-g", "120", out]
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                           bufsize=content_w * 4 * 4)
+
     n_workers = a.threads if a.threads > 0 else min(4, os.cpu_count() or 2)
     print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  内容 {content_w}x{content_h}  "
           f"pad {pad}  radius {radius}  帧 {start}..{start + limit}  "
           f"路径 {'legacy' if a.legacy else 'fast'}  合成线程 {n_workers}")
+    if a_count:
+        print(f"音频: {a_count} 轨混入 {audio.summary(audio_tracks)} → AAC {audio.AAC_BITRATE}")
+    elif audio_tracks:
+        print("音频: 音轨被静音或文件缺失，本次只出画面")
 
     # 每个工作线程独占一份 ComposeCtx（含可复用输出 buffer），避免跨线程踩 buffer
     tls = threading.local()

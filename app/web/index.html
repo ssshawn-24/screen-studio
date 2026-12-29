@@ -70,6 +70,9 @@
     border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; font-size: 12px;
   }
   .row input[type=color] { padding: 2px; height: 30px; }
+  .row input[type=checkbox] { width: auto; height: auto; margin: 0 5px 0 0; vertical-align: -1px; }
+  .row .chk { display: flex; align-items: center; color: var(--fg); font-size: 12px;
+              margin: 0; padding-top: 4px; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   h4 { margin: 14px 0 8px; font-size: 11px; font-weight: 600; color: var(--dim);
        text-transform: uppercase; letter-spacing: .6px; }
@@ -163,10 +166,27 @@
     <label>输出画布</label>
     <select id="canvas">
       <option value="">同录制分辨率</option>
+      <option value="3840x2160">3840×2160（4K）</option>
+      <option value="2560x1440">2560×1440</option>
       <option value="1920x1080">1920×1080</option>
       <option value="1280x720">1280×720（更快）</option>
     </select>
   </div>
+
+  <h4>音频</h4>
+  <div class="row two">
+    <div><label>系统音量 0–2</label><input id="sysVol" type="number" min="0" max="2" step="0.05" value="0.8"></div>
+    <div><label>麦克风音量 0–2</label><input id="micVol" type="number" min="0" max="2" step="0.05" value="1"></div>
+  </div>
+  <div class="row two">
+    <label class="chk"><input id="sysMute" type="checkbox">系统静音</label>
+    <label class="chk"><input id="micMute" type="checkbox">麦克风静音</label>
+  </div>
+  <div class="row two">
+    <label class="chk"><input id="micDenoise" type="checkbox" checked>麦克风降噪</label>
+    <div><label>对齐偏移 ms</label><input id="micOffset" type="number" min="-2000" max="2000" step="10" value="0"></div>
+  </div>
+  <div id="audioInfo" class="hint" style="margin-bottom:8px">无音频轨</div>
   <div class="hint">参数改完立即写回 project.json，刷新不丢</div>
 
   <h4>缩放段</h4>
@@ -181,6 +201,10 @@
   </div>
 
   <h4>录制</h4>
+  <div class="row two">
+    <div><label>系统声音设备</label><select id="audioSys"><option value="">无</option></select></div>
+    <div><label>麦克风设备</label><select id="audioMic"><option value="">无</option></select></div>
+  </div>
   <div class="row">
     <label>时长（秒，留空 = 手动停止）</label>
     <input id="duration" type="number" placeholder="留空则手动停止" min="1">
@@ -252,8 +276,9 @@ function renderList() {
     const tag = !p.hasRender ? "" :
       (p.renderStale ? ' · <span style="color:#ffcc80">待重出</span>'
                      : ' · <span style="color:var(--ok)">已成片</span>');
+    const aTag = p.audioTracks ? ` · 音轨 ${p.audioTracks}` : "";
     d.innerHTML = `<div class="n">${p.name.replace('.ssproj','')}</div>
-      <div class="m">${fmtDur(p.durationUs)} · ${p.frameCount} 帧 · ${p.encoder||''}${tag}</div>`;
+      <div class="m">${fmtDur(p.durationUs)} · ${p.frameCount} 帧 · ${p.encoder||''}${aTag}${tag}</div>`;
     d.onclick = () => select(p);
     box.appendChild(d);
   }
@@ -318,6 +343,22 @@ function fillSettings() {
   $("bgFrom").value = s.bgFrom;
   $("bgTo").value = s.bgTo;
   $("canvas").value = s.canvas || "";
+  const a = s.audio || {};
+  $("sysVol").value = (a.system || {}).volume ?? 0.8;
+  $("sysMute").checked = !!(a.system || {}).muted;
+  $("micVol").value = (a.mic || {}).volume ?? 1;
+  $("micMute").checked = !!(a.mic || {}).muted;
+  $("micDenoise").checked = !!(a.mic || {}).denoise;
+  $("micOffset").value = (a.mic || {}).offsetMs ?? 0;
+  renderAudioInfo();
+}
+
+function renderAudioInfo() {
+  const t = (doc && doc.audioTracks) || [];
+  $("audioInfo").textContent = t.length
+    ? "音轨: " + t.map(x => (x.kind === "mic" ? "麦克风" : "系统") +
+        " " + (x.durationUs / 1e6).toFixed(1) + "s").join(" + ")
+    : "无音频轨（录制时可选择设备）";
 }
 
 function updateUndo() {
@@ -591,6 +632,13 @@ function queueSettingsSave() {
   doc.settings = {
     padding: +$("padding").value, radius: +$("radius").value,
     bgFrom: $("bgFrom").value, bgTo: $("bgTo").value, canvas: $("canvas").value,
+    audio: {
+      system: { volume: +$("sysVol").value, muted: $("sysMute").checked },
+      mic: {
+        volume: +$("micVol").value, muted: $("micMute").checked,
+        denoise: $("micDenoise").checked, offsetMs: +$("micOffset").value,
+      },
+    },
   };
   if (!isFinite(doc.settings.padding) || !isFinite(doc.settings.radius)) return;
   $("padVal").textContent = doc.settings.padding + "px";
@@ -601,7 +649,8 @@ function queueSettingsSave() {
     listSig = "";             // 成片过期标记会变
   }, 350);
 }
-["padding", "radius", "bgFrom", "bgTo", "canvas"].forEach(id => {
+["padding", "radius", "bgFrom", "bgTo", "canvas", "sysVol", "micVol", "sysMute",
+ "micMute", "micDenoise", "micOffset"].forEach(id => {
   $(id).addEventListener("change", queueSettingsSave);
 });
 
@@ -758,7 +807,9 @@ $("btnRec").onclick = async () => {
   const dur = $("duration").value;
   await post("/api/record/start", {
     display: +$("display").value, fps: +$("fps").value,
-    duration: dur ? +dur : null
+    duration: dur ? +dur : null,
+    systemDevice: $("audioSys").value || null,
+    micDevice: $("audioMic").value || null
   });
 };
 
@@ -776,6 +827,29 @@ $("btnRender").onclick = async () => {
     bgFrom: s.bgFrom, bgTo: s.bgTo, canvas: s.canvas || null, jobs: 1
   });
 };
+
+// ---------------------------------------------------------------- 音频设备
+// 设备枚举会起一个 ffmpeg（约 200ms），只在页面打开时问一次；缺失时静默降级为无音频。
+async function loadAudioDevices() {
+  let j = {};
+  try { j = await (await fetch("/api/audio/devices")).json(); } catch (e) { return; }
+  const devices = j.devices || [];
+  const defs = j.defaults || {};
+  [["audioSys", defs.system], ["audioMic", defs.mic]].forEach(([id, def]) => {
+    const sel = $(id);
+    sel.innerHTML = '<option value="">无</option>';
+    for (const name of devices) {
+      const o = document.createElement("option");
+      o.value = name; o.textContent = name;
+      sel.appendChild(o);
+    }
+    if (def && devices.includes(def)) sel.value = def;
+  });
+  if (!devices.length) {
+    $("log").textContent = "未发现录音设备：系统声音需要“立体声混音”或虚拟声卡，本次只录视频";
+  }
+}
+loadAudioDevices();
 
 poll();
 </script>

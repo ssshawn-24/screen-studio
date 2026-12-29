@@ -62,6 +62,36 @@ def _write_json(path: Path, obj, indent: int | None) -> None:
     os.replace(tmp, path)
 
 
+# 音轨参数缺省值。与 ssr_capture.py 写入 project.json 的结构保持一致：
+# 录制端先落一份，编辑端只做钳制与补全，渲染端（tools/audio.py）按 kind 取。
+AUDIO_DEFAULTS = {
+    "system": {"volume": 0.8, "muted": False},
+    "mic": {"volume": 1.0, "muted": False, "denoise": True, "offsetMs": 0,
+            "rnnoiseModel": ""},
+}
+
+
+def _audio_ui(src: dict | None) -> dict:
+    src = src or {}
+    out = {}
+    for kind, d in AUDIO_DEFAULTS.items():
+        cfg = src.get(kind) or {}
+        try:
+            vol = _clamp(float(cfg.get("volume", d["volume"])), 0.0, 2.0)
+        except (TypeError, ValueError):
+            vol = float(d["volume"])
+        item = {"volume": round(vol, 2), "muted": bool(cfg.get("muted", d["muted"]))}
+        if kind == "mic":
+            item["denoise"] = bool(cfg.get("denoise", d["denoise"]))
+            try:
+                item["offsetMs"] = int(_clamp(int(cfg.get("offsetMs", 0)), -2000, 2000))
+            except (TypeError, ValueError):
+                item["offsetMs"] = 0
+            item["rnnoiseModel"] = str(cfg.get("rnnoiseModel") or "")
+        out[kind] = item
+    return out
+
+
 class Doc:
     """一份 .ssproj 的编辑态。所有方法都要求在 self.lock 内调用。"""
 
@@ -176,12 +206,15 @@ class Doc:
             "bgFrom": _hex(bg.get("from"), "#1a1a2e"),
             "bgTo": _hex(bg.get("to"), "#0f3460"),
             "canvas": str(s.get("canvas") or ""),
+            "audio": _audio_ui(s.get("audio")),
         }
 
     def state(self, with_frames: bool = True) -> dict:
         zoom = self.zoom
         if not with_frames:
             zoom = {k: v for k, v in zoom.items() if k != "frames"}
+        rec = self.pj["recordings"][0]
+        tracks = ((rec.get("audio") or {}).get("tracks") or [])
         return {
             "settings": self.ui_settings(),
             "segments": self.segments,
@@ -189,6 +222,14 @@ class Doc:
             "durationUs": int(self.duration * 1e6),
             "width": self.w,
             "height": self.h,
+            "audioTracks": [{
+                "kind": t.get("kind", ""),
+                "device": t.get("device", ""),
+                "durationUs": int(t.get("durationUs", 0)),
+                "sampleRate": int(t.get("sampleRate", 0)),
+                "channels": int(t.get("channels", 0)),
+                "file": t.get("file", ""),
+            } for t in tracks],
             "canUndo": bool(self._undo),
             "canRedo": bool(self._redo),
             "historyDepth": len(self._undo),
@@ -201,12 +242,20 @@ class Doc:
         bg = s.setdefault("background", {"kind": "gradient"})
         cur = self.ui_settings()
 
+        # 音频是嵌套结构：按 kind 浅合并，未提交的字段保持原值
+        audio_new = copy.deepcopy(cur["audio"])
+        for kind, part in (patch.get("audio") or {}).items():
+            if kind in audio_new and isinstance(part, dict):
+                audio_new[kind].update(part)
+        audio_new = _audio_ui(audio_new)
+
         new = {
             "padding": int(_clamp(int(patch.get("padding", cur["padding"])), 0, 400)),
             "radius": int(_clamp(int(patch.get("radius", cur["radius"])), 0, 120)),
             "bgFrom": _hex(patch.get("bgFrom"), cur["bgFrom"]),
             "bgTo": _hex(patch.get("bgTo"), cur["bgTo"]),
             "canvas": str(patch.get("canvas", cur["canvas"]) or ""),
+            "audio": audio_new,
         }
         if new == cur:
             return False
@@ -221,6 +270,7 @@ class Doc:
             s["canvas"] = new["canvas"]
         else:
             s.pop("canvas", None)
+        s["audio"] = new["audio"]
         self._persist()
         return True
 

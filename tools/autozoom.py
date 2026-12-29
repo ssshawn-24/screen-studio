@@ -187,6 +187,13 @@ def build_segments(points, out_w, out_h, duration):
         scale = min(scale_w, scale_h, MAX_ZOOM)
         scale = max(scale, MIN_ZOOM)
 
+        # 段中心必须让 viewport 留在源图内：否则弹簧从第一帧起就朝画面外加速，
+        # 前几百毫秒的轨迹全是钳制后的贴边状态。编辑器拖拽也走同一套钳制。
+        half_w = out_w / (2.0 * scale)
+        half_h = out_h / (2.0 * scale)
+        cx = min(max(cx, half_w), out_w - half_w)
+        cy = min(max(cy, half_h), out_h - half_h)
+
         t0 = cl[0][0] - 0.25
         t1 = cl[-1][0] + 0.45
         segs.append({
