@@ -51,7 +51,8 @@ tools/
   ssr_capture.py             Python 参考实现（与 Rust 版字节级兼容）
   verify_proj.py             产物校验器，等价于 --inspect
   autozoom.py                自动缩放：事件流 -> 平滑 viewport 轨迹（含 --selftest）
-  render.py                  合成渲染：背景/圆角/阴影/缩放 -> NVENC 成片
+  render.py                  合成渲染：背景/圆角/阴影/缩放/光标 -> NVENC 成片
+  cursorfx.py                按事件轨迹重绘矢量光标 + 点击脉冲
   make_synthetic_events.py   合成 golden 轨迹（autozoom 的测试输入）
   move_cursor_probe.py       光标轨迹探针（本机输入注入被禁时用不上）
 fixtures/    录制样本 + golden 轨迹 + 渲染结果

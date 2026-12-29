@@ -29,7 +29,10 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+import cursorfx
+
 FPS = 60
+CURSOR_BASE = 44          # 光标的源图基准高度（px），输出时随 scale 等比放大
 
 
 # --------------------------------------------------------------------------
@@ -69,7 +72,8 @@ def make_shadow(mask: Image.Image, margin: int, blur: int, opacity: float) -> Im
 
 
 def compose(src: Image.Image, zf, mask, cw: int, ch: int, ox: int, oy: int,
-            bg: Image.Image, shadow: Image.Image, margin: int, sh_dy: int) -> Image.Image:
+            bg: Image.Image, shadow: Image.Image, margin: int, sh_dy: int,
+            cur=None, pulses=()) -> Image.Image:
     _t, cx, cy, scale = zf
     sw, sh = src.size
     # viewport 尺寸与左上角（与 autozoom 的钳制逻辑保持一致，双保险）
@@ -82,6 +86,27 @@ def compose(src: Image.Image, zf, mask, cw: int, ch: int, ox: int, oy: int,
     # 放大用 BICUBIC（快 2~3 倍，肉眼无差）；缩小用 LANCZOS 防混叠
     resample = Image.BICUBIC if scale > 1.2 else Image.LANCZOS
     content = src.crop(tuple(int(round(v)) for v in box)).resize((cw, ch), resample)
+
+    # 光标与点击脉冲画在内容层上：随后被圆角遮罩裁掉，和真实屏幕录制的行为一致
+    k_out = cw / vw                                   # 源图 px -> 输出 px
+    if cur is not None and cur[2]:
+        rx = (cur[0] - box[0]) / vw
+        ry = (cur[1] - box[1]) / vh
+        if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+            cb = cursorfx.make_cursor(int(CURSOR_BASE * k_out))
+            content.paste(cb, (int(rx * cw), int(ry * ch)), cb)
+    for (px, py, k) in pulses:
+        rx = (px - box[0]) / vw
+        ry = (py - box[1]) / vh
+        if -0.15 <= rx <= 1.15 and -0.15 <= ry <= 1.15:
+            r = (10.0 + 34.0 * k) * k_out
+            alpha = int(215 * (1.0 - k) ** 1.4)
+            layer = Image.new("RGBA", content.size, (0, 0, 0, 0))
+            ImageDraw.Draw(layer).ellipse(
+                [rx * cw - r, ry * ch - r, rx * cw + r, ry * ch + r],
+                outline=(255, 255, 255, alpha), width=max(2, int((2 + 3 * k) * k_out)))
+            content.alpha_composite(layer)
+
     content.putalpha(mask)
 
     canvas = bg.copy()
@@ -102,6 +127,7 @@ def main() -> int:
     ap.add_argument("--bg-from", default=None)
     ap.add_argument("--bg-to", default=None)
     ap.add_argument("--preview", type=int, default=0, help="只渲染前 N 帧")
+    ap.add_argument("--no-cursor", action="store_true", help="不重绘光标，用于 A/B 对比")
     ap.add_argument("--out", default=None)
     ap.add_argument("--encoder", default="hevc_nvenc")
     ap.add_argument("--qp", type=int, default=20)
@@ -153,6 +179,18 @@ def main() -> int:
     video = os.path.join(media, "video.mkv")
     out = a.out or os.path.join(a.proj, "render.mp4")
 
+    # --- 光标轨迹 ---
+    track, clicks = [], []
+    if not a.no_cursor:
+        events = os.path.join(media, "events.bin")
+        if os.path.exists(events):
+            vt0 = rec.get("videoT0Us") or rec.get("captureStartUs") or 0
+            dur = zoom["durationUs"] / 1e6
+            track, clicks = cursorfx.load_track(
+                events, vt0, dur, FPS, (vs["x"], vs["y"]), src_w, src_h)
+            vis = sum(1 for c in track if c and c[2])
+            print(f"光标: {len(track)} 帧轨迹，{vis} 帧可见，点击 {len(clicks)} 次")
+
     # --- 解码：VFR 源 -> 均匀 CFR 60，每帧 i 对应 t = i/60 ---
     dec_cmd = [a.ffmpeg, "-v", "error", "-i", video,
                "-vf", f"fps={FPS}", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
@@ -193,8 +231,10 @@ def main() -> int:
                     np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 4), "RGBA")
                 last = src
             zf = frames[min(i, len(frames) - 1)]
+            cur = track[i] if i < len(track) else (track[-1] if track else None)
+            pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
             canvas = compose(src, zf, mask, content_w, content_h, ox, oy,
-                             bg, shadow, margin, sh_dy)
+                             bg, shadow, margin, sh_dy, cur=cur, pulses=pulses)
             enc.stdin.write(canvas.tobytes())
             written += 1
             if written % 60 == 0:
