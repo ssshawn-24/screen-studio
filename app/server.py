@@ -16,12 +16,26 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from editor import Editor
 from jobs import Manager, _list_projects
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = Path(__file__).resolve().parent / "web"
 
 MGR = Manager()
+EDITOR = Editor()
+
+
+def _proj_dir(rel: str) -> Path | None:
+    """把 recordings/xxx.ssproj 之类的前端参数解析成一个合法的项目目录。"""
+    if not rel or ".." in rel:
+        return None
+    p = (ROOT / rel).resolve()
+    try:
+        p.relative_to(ROOT.resolve())
+    except ValueError:
+        return None
+    return p if (p / "project.json").is_file() else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -94,12 +108,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(size))
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
-            with path.open("rb") as f:
-                while True:
-                    chunk = f.read(1 << 16)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            # 拖进度条时浏览器会主动掐断上一个请求，属正常现象，不该刷一屏 traceback
+            try:
+                with path.open("rb") as f:
+                    while True:
+                        chunk = f.read(1 << 16)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass
             return
 
         m = re.match(r"bytes=(\d*)-(\d*)", rng.strip())
@@ -123,12 +141,15 @@ class Handler(BaseHTTPRequestHandler):
         with path.open("rb") as f:
             f.seek(start)
             left = length
-            while left > 0:
-                chunk = f.read(min(1 << 16, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+            try:
+                while left > 0:
+                    chunk = f.read(min(1 << 16, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                pass
 
     # -- 路由 ------------------------------------------------------------
 
@@ -144,7 +165,31 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(MGR.status())
         if p == "/api/projects":
             return self._send_json({"projects": _list_projects()})
+        if p == "/api/project":
+            return self._get_project()
         return self._404()
+
+    # -- 编辑（P3）-------------------------------------------------------
+
+    def _get_project(self) -> None:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        proj = _proj_dir((q.get("proj") or [""])[0])
+        if proj is None:
+            return self._send_json({"error": "项目不存在"}, 404)
+        doc = EDITOR.doc(proj)
+        with doc.lock:
+            state = doc.state(with_frames=True)
+        return self._send_json(state)
+
+    def _edit(self, proj: Path, fn) -> None:
+        """编辑请求统一入口：渲染/录制期间禁止改文件，避免与子进程抢同一份 json。"""
+        if MGR.busy():
+            return self._send_json({"error": "任务运行中，稍后再编辑"}, 409)
+        doc = EDITOR.doc(proj)
+        with doc.lock:
+            fn(doc)
+            state = doc.state(with_frames=True)
+        return self._send_json(state)
 
     def do_POST(self) -> None:                      # noqa: N802
         p = urllib.parse.urlparse(self.path).path
@@ -182,6 +227,31 @@ class Handler(BaseHTTPRequestHandler):
                     jobs_=int(body.get("jobs", 1)),
                 )
                 return self._send_json({"ok": True, "task": t.snapshot()})
+            if p.startswith("/api/settings") or p.startswith("/api/zoom/"):
+                proj = _proj_dir(body.get("proj") or "")
+                if proj is None:
+                    return self._send_json({"error": "项目不存在"}, 404)
+                if p == "/api/settings":
+                    return self._edit(proj, lambda d: d.set_settings(body))
+                if p == "/api/zoom/move":
+                    return self._edit(proj, lambda d: d.move_segment(
+                        int(body.get("index", -1)), body.get("cx"),
+                        body.get("cy"), body.get("scale")))
+                if p == "/api/zoom/add":
+                    cx = body.get("cx")
+                    cy = body.get("cy")
+                    sc = body.get("scale")
+                    return self._edit(proj, lambda d: d.add_segment(
+                        float(body.get("t") or 0),
+                        float(cx) if cx is not None else d.w / 2.0,
+                        float(cy) if cy is not None else d.h / 2.0,
+                        float(sc) if sc else 1.8))
+                if p == "/api/zoom/delete":
+                    return self._edit(proj, lambda d: d.delete_segment(int(body.get("index", -1))))
+                if p == "/api/zoom/undo":
+                    return self._edit(proj, lambda d: d.undo())
+                if p == "/api/zoom/redo":
+                    return self._edit(proj, lambda d: d.redo())
         except RuntimeError as e:
             return self._send_json({"error": str(e)}, 409)
         except Exception as e:                      # noqa: BLE001

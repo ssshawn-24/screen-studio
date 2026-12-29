@@ -7,93 +7,149 @@
   :root {
     --bg: #14161c; --panel: #1c1f28; --line: #2a2f3a;
     --fg: #e6e8ee; --dim: #8b93a5; --accent: #4c8dff; --rec: #e5484d; --ok: #30a46c;
+    --mono: Consolas, "Cascadia Mono", monospace;
   }
   * { box-sizing: border-box; }
   body {
     margin: 0; height: 100vh; overflow: hidden;
     background: var(--bg); color: var(--fg);
     font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
-    display: grid; grid-template-rows: 48px 1fr 120px; grid-template-columns: 260px 1fr 280px;
-    grid-template-areas: "top top top" "list main side" "log log log";
+    display: grid;
+    grid-template-rows: 48px 1fr 128px 76px;
+    grid-template-columns: 250px 1fr 280px;
+    grid-template-areas: "top top top" "list main side" "tl tl tl" "log log log";
   }
-  header { grid-area: top; display: flex; align-items: center; gap: 12px;
-           padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header { grid-area: top; display: flex; align-items: center; gap: 10px;
+           padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
   header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: .3px; }
-  header .sp { flex: 1; }
+  .sp { flex: 1; }
   button {
     background: #262b36; color: var(--fg); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px;
+    border-radius: 6px; padding: 6px 13px; cursor: pointer; font-size: 13px;
   }
   button:hover:not(:disabled) { background: #2f3542; }
-  button:disabled { opacity: .45; cursor: not-allowed; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.danger { background: var(--rec); border-color: var(--rec); color: #fff; }
+  button.icon { padding: 5px 9px; font-size: 14px; line-height: 1; }
   aside#list { grid-area: list; border-right: 1px solid var(--line); overflow-y: auto; padding: 8px; }
   aside#side { grid-area: side; border-left: 1px solid var(--line); overflow-y: auto; padding: 12px; }
-  main { grid-area: main; display: flex; flex-direction: column; min-width: 0; }
-  .preview { flex: 1; display: flex; align-items: center; justify-content: center;
-             background: #0f1115; padding: 16px; min-height: 0; }
-  video { max-width: 100%; max-height: 100%; background: #000; border-radius: 8px; }
-  .empty { color: var(--dim); text-align: center; }
-  .item {
-    padding: 8px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;
-    border: 1px solid transparent;
+  main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  #stage { flex: 1; position: relative; display: flex; align-items: center;
+           justify-content: center; background: #0f1115; padding: 10px; min-height: 0; }
+  video { max-width: 100%; max-height: 100%; background: #000; border-radius: 6px; display: block; }
+  #overlay { position: absolute; overflow: hidden; pointer-events: none; display: none; border-radius: 6px; }
+  #focus {
+    position: absolute; border: 2px solid var(--accent); border-radius: 4px;
+    box-shadow: 0 0 0 100vmax rgba(6, 8, 12, .58);
+    cursor: move; pointer-events: auto; will-change: left, top, width, height;
   }
+  #focus.off { border-style: dashed; border-color: #5a6b8c; cursor: crosshair; }
+  #focus i {
+    position: absolute; width: 10px; height: 10px; margin: -6px 0 0 -6px;
+    background: var(--accent); border: 1px solid #fff; border-radius: 2px;
+  }
+  #focus i[data-h=nw] { left: 0; top: 0; cursor: nwse-resize; }
+  #focus i[data-h=ne] { left: 100%; top: 0; cursor: nesw-resize; }
+  #focus i[data-h=sw] { left: 0; top: 100%; cursor: nesw-resize; }
+  #focus i[data-h=se] { left: 100%; top: 100%; cursor: nwse-resize; }
+  #focus.off i { display: none; }
+  .empty { color: var(--dim); text-align: center; }
+  .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+             border-top: 1px solid var(--line); }
+  .item { padding: 8px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;
+          border: 1px solid transparent; }
   .item:hover { background: #232833; }
   .item.active { background: #262f43; border-color: var(--accent); }
   .item .n { font-weight: 600; font-size: 12px; word-break: break-all; }
   .item .m { color: var(--dim); font-size: 11px; }
-  .row { margin-bottom: 12px; }
-  .row label { display: block; color: var(--dim); font-size: 11px; margin-bottom: 4px; }
+  .row { margin-bottom: 11px; }
+  .row label { display: block; color: var(--dim); font-size: 11px; margin-bottom: 3px; }
   .row input, .row select {
     width: 100%; background: #15181f; color: var(--fg);
     border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; font-size: 12px;
   }
   .row input[type=color] { padding: 2px; height: 30px; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  h4 { margin: 14px 0 8px; font-size: 11px; font-weight: 600; color: var(--dim);
+       text-transform: uppercase; letter-spacing: .6px; }
+  h4:first-child { margin-top: 0; }
   footer#log { grid-area: log; border-top: 1px solid var(--line); background: var(--panel);
-               padding: 8px 16px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11px;
+               padding: 6px 14px; overflow-y: auto; font-family: var(--mono); font-size: 11px;
                color: #a8b0c0; white-space: pre-wrap; }
   .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #262b36; color: var(--dim); }
   .badge.run { background: #2f3b2f; color: #6ee7a8; }
   .badge.err { background: #3d2224; color: #ff8d90; }
+  .badge.warn { background: #3d3222; color: #ffcc80; }
   .bar { height: 4px; background: #262b36; border-radius: 2px; overflow: hidden; margin-top: 6px; }
   .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
-  .hint { color: var(--dim); font-size: 11px; margin-top: 4px; }
+  .hint { color: var(--dim); font-size: 11px; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  #tl { grid-area: tl; border-top: 1px solid var(--line); background: var(--panel);
+        padding: 6px 14px 10px; display: flex; flex-direction: column; min-height: 0; }
+  .tl-head { display: flex; align-items: center; gap: 10px; font-size: 11px;
+             color: var(--dim); margin-bottom: 2px; }
+  #ruler { position: relative; height: 17px; font-size: 10px; color: var(--dim); }
+  #ruler .tick { position: absolute; top: 0; border-left: 1px solid var(--line);
+                 padding-left: 3px; height: 100%; white-space: nowrap; }
+  #track { position: relative; height: 56px; background: #15181f; border: 1px solid var(--line);
+           border-radius: 5px; cursor: crosshair; touch-action: none; overflow: hidden; }
+  #segs { position: absolute; inset: 2px 0 auto 0; height: 26px; }
+  .seg { position: absolute; top: 0; height: 22px; background: #2c3f63; border: 1px solid #4c8dff;
+         border-radius: 4px; font-size: 10px; line-height: 20px; color: #cfe0ff;
+         text-align: center; overflow: hidden; cursor: pointer; }
+  .seg.sel { background: #3d5c94; border-color: #8ab4ff; }
+  .seg:hover { background: #35507f; }
+  #playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--rec);
+              pointer-events: none; }
+  #playhead > b { position: absolute; top: -1px; left: -5px; width: 11px; height: 8px;
+                  background: var(--rec); border-radius: 1px; }
 </style>
 </head>
 <body>
 <header>
   <h1>screen-studio</h1>
   <span id="badge" class="badge">就绪</span>
+  <button id="btnUndo" class="icon" title="撤销 (Ctrl+Z)" disabled>↶</button>
+  <button id="btnRedo" class="icon" title="重做 (Ctrl+Shift+Z)" disabled>↷</button>
   <span class="sp"></span>
-  <span id="taskInfo" style="color:var(--dim);font-size:12px"></span>
+  <span id="taskInfo" class="hint"></span>
   <button id="btnRec" class="danger">● 开始录制</button>
 </header>
 
 <aside id="list">
-  <div style="color:var(--dim);font-size:11px;padding:4px 6px 8px">录制项目</div>
+  <div class="hint" style="padding:2px 6px 8px">录制项目</div>
   <div id="items"></div>
 </aside>
 
 <main>
-  <div class="preview">
-    <video id="player" controls playsinline style="display:none"></video>
+  <div id="stage">
+    <video id="player" playsinline style="display:none"></video>
+    <div id="overlay"><div id="focus" class="off">
+      <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
+    </div></div>
     <div id="empty" class="empty">
-      还没有选中录制<br><span style="font-size:11px">点左上角「开始录制」，或从左侧选一个项目</span>
+      还没有选中录制<br><span style="font-size:11px">点右上角「开始录制」，或从左侧选一个项目</span>
     </div>
   </div>
-  <div style="padding:10px 16px;border-top:1px solid var(--line);display:flex;gap:8px;align-items:center">
-    <button id="btnZoom" disabled>自动缩放</button>
+  <div class="toolbar">
+    <button id="btnPlay" class="icon" title="播放 / 暂停 (空格)">▶</button>
+    <button id="btnPrev" class="icon" title="上一帧 (←)">⏴</button>
+    <button id="btnNext" class="icon" title="下一帧 (→)">⏵</button>
+    <span id="timeRead" class="mono hint">0.000s</span>
+    <span class="sp"></span>
+    <button id="btnMode" disabled title="切换原始画面 / 成片">预览：原始</button>
+    <button id="btnZoom" disabled title="按光标事件重算自动缩放">自动缩放</button>
     <button id="btnRender" class="primary" disabled>出片</button>
-    <span id="renderInfo" style="color:var(--dim);font-size:11px"></span>
+    <span id="renderInfo" class="hint"></span>
   </div>
 </main>
 
 <aside id="side">
+  <h4>输出</h4>
   <div class="row">
-    <label>内边距 padding</label>
-    <input id="padding" type="number" value="96" min="0" max="400">
+    <label>内边距 padding <span id="padVal" class="mono"></span></label>
+    <input id="padding" type="number" value="96" min="0" max="400" step="4">
   </div>
   <div class="row">
     <label>圆角 radius</label>
@@ -111,80 +167,517 @@
       <option value="1280x720">1280×720（更快）</option>
     </select>
   </div>
+  <div class="hint">参数改完立即写回 project.json，刷新不丢</div>
+
+  <h4>缩放段</h4>
+  <div id="segInfo" class="hint" style="margin-bottom:8px">未选中</div>
+  <div class="two" style="margin-bottom:8px">
+    <button id="btnAddSeg">＋ 新建</button>
+    <button id="btnDelSeg">删除</button>
+  </div>
   <div class="row">
-    <label>录制时长（秒，留空 = 手动停止）</label>
+    <label>当前段缩放倍率</label>
+    <input id="segScale" type="number" step="0.05" min="1" max="3" value="1.8" disabled>
+  </div>
+
+  <h4>录制</h4>
+  <div class="row">
+    <label>时长（秒，留空 = 手动停止）</label>
     <input id="duration" type="number" placeholder="留空则手动停止" min="1">
   </div>
   <div class="row two">
     <div><label>显示器</label><input id="display" type="number" value="0" min="0"></div>
     <div><label>帧率</label><input id="fps" type="number" value="60" min="15" max="144"></div>
   </div>
-  <div class="hint">编码器由程序自动探测（NVIDIA→nvenc，AMD→amf）</div>
+  <div class="hint">编码器自动探测（NVIDIA→nvenc，AMD→amf）</div>
   <div class="bar"><i id="bar"></i></div>
 </aside>
+
+<section id="tl">
+  <div class="tl-head">
+    <span>时间轴</span>
+    <span id="tlInfo" class="mono">—</span>
+    <span class="sp"></span>
+    <span id="tlHint">拖动焦点框移动 · 拖角改倍率 · 双击新建段 · ← → 逐帧 · Ctrl+Z 撤销</span>
+  </div>
+  <div id="ruler"></div>
+  <div id="track">
+    <div id="segs"></div>
+    <div id="playhead"><b></b></div>
+  </div>
+</section>
 
 <footer id="log">等待操作……</footer>
 
 <script>
 const $ = (id) => document.getElementById(id);
+const player = $("player"), overlay = $("overlay"), focusBox = $("focus");
+
 let S = { task: null, projects: [] };
-let selected = null;          // 当前选中的项目 name
-let polling = true;
+let projName = null;      // rec-20261229-105010.ssproj
+let proj = null;          // recordings/rec-20261229-105010.ssproj
+let doc = null;           // /api/project 的完整状态
+let mode = "edit";        // edit(原始+焦点框) | render(成片)
+let cur = 0;              // 播放头（秒）
+let selSeg = -1;
+let drag = null;
+let saveTimer = null;
+let lastTaskState = "";
+let listSig = "";
 
-function fmtDur(us) {
+// ---------------------------------------------------------------- 格式化
+const fmtDur = (us) => {
   const s = (us || 0) / 1e6;
-  return s >= 60 ? `${Math.floor(s/60)}m${Math.round(s%60)}s` : `${s.toFixed(1)}s`;
-}
-function fmtSize(b) {
-  if (!b) return "—";
-  return b > 1048576 ? (b/1048576).toFixed(1)+" MB" : (b/1024).toFixed(0)+" KB";
-}
+  return s >= 60 ? `${Math.floor(s/60)}m${(s%60).toFixed(0)}s` : `${s.toFixed(1)}s`;
+};
+const fmtSize = (b) => !b ? "—" : (b > 1048576 ? (b/1048576).toFixed(1)+" MB" : (b/1024).toFixed(0)+" KB");
+const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
+const D = () => doc ? (doc.zoom.durationUs || doc.durationUs || 0) / 1e6 : 0;
+const FPS = () => doc ? (doc.zoom.fps || 60) : 60;
 
+// ---------------------------------------------------------------- 列表
 function renderList() {
+  const sig = JSON.stringify(S.projects);
+  if (sig === listSig) return;            // 800ms 轮询不重建 DOM
+  listSig = sig;
   const box = $("items");
   box.innerHTML = "";
   if (!S.projects.length) {
-    box.innerHTML = '<div style="color:var(--dim);font-size:11px;padding:4px 6px">还没有录制</div>';
+    box.innerHTML = '<div class="hint" style="padding:2px 6px">还没有录制</div>';
     return;
   }
   for (const p of S.projects) {
     const d = document.createElement("div");
-    d.className = "item" + (p.name === selected ? " active" : "");
+    d.className = "item" + (p.name === projName ? " active" : "");
+    const tag = !p.hasRender ? "" :
+      (p.renderStale ? ' · <span style="color:#ffcc80">待重出</span>'
+                     : ' · <span style="color:var(--ok)">已成片</span>');
     d.innerHTML = `<div class="n">${p.name.replace('.ssproj','')}</div>
-      <div class="m">${fmtDur(p.durationUs)} · ${p.frameCount} 帧 · ${p.encoder||''}
-      ${p.hasRender ? ' · <span style="color:var(--ok)">已成片</span>' : ''}</div>`;
+      <div class="m">${fmtDur(p.durationUs)} · ${p.frameCount} 帧 · ${p.encoder||''}${tag}</div>`;
     d.onclick = () => select(p);
     box.appendChild(d);
   }
 }
 
-function select(p) {
-  selected = p.name;
+// ---------------------------------------------------------------- 载入
+async function select(p) {
+  if (proj && doc && projName === p.name) { renderList(); return; }
+  projName = p.name;
+  proj = `recordings/${p.name}`;
+  mode = "edit";
+  selSeg = -1;
+  cur = 0;
+  player.pause();
   renderList();
-  const hasRender = p.hasRender;
-  const src = hasRender
-    ? `/media/recordings/${p.name}/render.mp4`
-    : `/media/recordings/${p.name}/media/${p.id}/video.mkv`;
-  const v = $("player");
-  v.src = src + "?t=" + Date.now();
-  v.style.display = "block";
   $("empty").style.display = "none";
-  $("btnZoom").disabled = false;
-  $("btnRender").disabled = false;
-  $("renderInfo").textContent = hasRender
-    ? `成片 ${fmtSize(p.renderSize)}` : "原始录制（未出片）";
+  $("player").style.display = "block";
+  $("btnMode").disabled = !p.hasRender;
+  $("btnMode").textContent = "预览：原始";
+  setVideoSrc(editSrc(p), 0);
+  await loadDoc();
 }
 
+function editSrc(p) { return `/media/recordings/${p.name}/media/${p.id}/video.mkv`; }
+function renderSrc(p) { return `/media/recordings/${p.name}/render.mp4?v=${Date.now()}`; }
+
+function setVideoSrc(src, seekTo) {
+  const v = player;
+  v.src = src;
+  v.onloadedmetadata = () => {
+    v.currentTime = clamp(seekTo || 0, 0, Math.max(0, (v.duration || 0) - 0.01));
+    syncOverlay();
+    paint();
+  };
+}
+
+async function loadDoc() {
+  try {
+    const r = await fetch(`/api/project?proj=${encodeURIComponent(proj)}`);
+    const j = await r.json();
+    if (!r.ok) { toast("打开项目失败: " + (j.error || r.status)); return; }
+    applyDoc(j, true);
+  } catch (e) { toast("打开项目失败: " + e); }
+}
+
+function applyDoc(st, syncInputs) {
+  doc = st;
+  if (syncInputs) fillSettings();
+  if (selSeg >= doc.segments.length) selSeg = -1;
+  renderTimeline();
+  paint();
+  updateUndo();
+  updateSegPanel();
+}
+
+function fillSettings() {
+  if (!doc) return;
+  const s = doc.settings;
+  $("padding").value = s.padding;
+  $("padVal").textContent = s.padding + "px";
+  $("radius").value = s.radius;
+  $("bgFrom").value = s.bgFrom;
+  $("bgTo").value = s.bgTo;
+  $("canvas").value = s.canvas || "";
+}
+
+function updateUndo() {
+  $("btnUndo").disabled = !doc || !doc.canUndo;
+  $("btnRedo").disabled = !doc || !doc.canRedo;
+}
+
+// ---------------------------------------------------------------- 时间轴
+function renderTimeline() {
+  const Ds = D();
+  $("tlInfo").textContent = doc
+    ? `${Ds.toFixed(2)}s · ${doc.segments.length} 段 · ${doc.zoom.frames.length} 帧查表`
+    : "—";
+
+  // 刻度：挑一个让刻度数 ≤ 24 的步长
+  const steps = [0.1,0.2,0.5,1,2,5,10,15,30,60,120,300,600];
+  const step = steps.find(s => Ds / s <= 24) || 600;
+  const ruler = $("ruler");
+  ruler.innerHTML = "";
+  if (Ds > 0) for (let t = 0; t <= Ds + 1e-6; t += step) {
+    const d = document.createElement("div");
+    d.className = "tick";
+    d.style.left = (t / Ds * 100) + "%";
+    d.textContent = step >= 1 ? `${t.toFixed(0)}s` : `${t.toFixed(1)}s`;
+    if (t / Ds > 0.94) d.style.transform = "translateX(-100%)";
+    ruler.appendChild(d);
+  }
+
+  const segs = $("segs");
+  segs.innerHTML = "";
+  doc && doc.segments.forEach((s, i) => {
+    const d = document.createElement("div");
+    d.className = "seg" + (i === selSeg ? " sel" : "");
+    d.style.left = (s.t0 / Ds * 100) + "%";
+    d.style.width = Math.max(0.6, (s.t1 - s.t0) / Ds * 100) + "%";
+    d.textContent = s.scale.toFixed(2) + "×";
+    d.title = `${s.t0.toFixed(2)}s → ${s.t1.toFixed(2)}s  ${s.scale.toFixed(2)}×  (${Math.round(s.cx)}, ${Math.round(s.cy)})`;
+    d.onpointerdown = (e) => { e.stopPropagation(); };
+    d.onclick = (e) => {
+      e.stopPropagation();
+      selSeg = i;
+      seek((s.t0 + s.t1) / 2);
+      renderTimeline();
+      updateSegPanel();
+    };
+    segs.appendChild(d);
+  });
+  paint();
+}
+
+function paintPlayhead() {
+  const Ds = D();
+  $("playhead").style.left = (Ds > 0 ? clamp(cur / Ds, 0, 1) * 100 : 0) + "%";
+}
+
+function seek(t) {
+  cur = clamp(t, 0, Math.max(0, D() - 0.001));
+  if (player.readyState >= 1) player.currentTime = cur;
+  paint();
+}
+
+// ---------------------------------------------------------------- 焦点框
+function frameAt(t) {
+  if (!doc) return null;
+  const fr = doc.zoom.frames;
+  if (!fr || !fr.length) return [0, doc.width / 2, doc.height / 2, 1];
+  const i = clamp(Math.round(t * FPS()), 0, fr.length - 1);
+  return fr[i];
+}
+
+function activeSeg(t) {
+  if (!doc) return -1;
+  for (let i = 0; i < doc.segments.length; i++) {
+    const s = doc.segments[i];
+    if (t >= s.t0 && t <= s.t1) return i;
+  }
+  return -1;
+}
+
+function syncOverlay() {
+  const st = $("stage").getBoundingClientRect();
+  const vr = player.getBoundingClientRect();
+  overlay.style.left = (vr.left - st.left) + "px";
+  overlay.style.top = (vr.top - st.top) + "px";
+  overlay.style.width = vr.width + "px";
+  overlay.style.height = vr.height + "px";
+}
+
+function paintBox(cx, cy, scale, off) {
+  const W = doc.zoom.width, H = doc.zoom.height;
+  const vw = W / scale, vh = H / scale;
+  const l = (cx - vw / 2) / W, t = (cy - vh / 2) / H;
+  focusBox.style.left = (l * 100) + "%";
+  focusBox.style.top = (t * 100) + "%";
+  focusBox.style.width = (vw / W * 100) + "%";
+  focusBox.style.height = (vh / H * 100) + "%";
+  focusBox.classList.toggle("off", !!off);
+}
+
+function paint() {
+  if (!doc) return;
+  const editing = mode === "edit";
+  overlay.style.display = editing ? "block" : "none";
+  if (editing) {
+    syncOverlay();
+    if (drag) paintBox(drag.cx, drag.cy, drag.scale, false);
+    else {
+      const f = frameAt(cur);
+      paintBox(f[1], f[2], f[3], activeSeg(cur) < 0);
+    }
+  }
+  paintPlayhead();
+  const f = frameAt(cur);
+  $("timeRead").textContent =
+    `${cur.toFixed(3)}s / ${D().toFixed(3)}s  ·  f ${Math.round(cur * FPS())}` +
+    `  ·  ${f[3].toFixed(2)}×`;
+}
+
+function setFocusDragVisual(on) {
+  focusBox.style.cursor = on ? "grabbing" : "move";
+}
+
+focusBox.addEventListener("pointerdown", (e) => {
+  if (!doc || mode !== "edit") return;
+  const i = activeSeg(cur);
+  const f = frameAt(cur);
+  const rect = overlay.getBoundingClientRect();
+  const pxPerScreen = doc.zoom.width / Math.max(1, rect.width);
+  drag = {
+    handle: e.target.dataset.h || null,
+    idx: i,
+    cx: i >= 0 ? doc.segments[i].cx : f[1],
+    cy: i >= 0 ? doc.segments[i].cy : f[2],
+    scale: i >= 0 ? doc.segments[i].scale : 1.8,
+    x0: e.clientX, y0: e.clientY,
+    px: pxPerScreen,
+    rect,
+    moved: false,
+  };
+  focusBox.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+
+focusBox.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  const W = doc.zoom.width, H = doc.zoom.height;
+  if (!drag.moved && Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) < 2) return;
+  drag.moved = true;
+  setFocusDragVisual(true);
+
+  if (drag.handle) {
+    // 角手柄：鼠标与中心的距离决定视口半宽/半高 → scale
+    const mx = (e.clientX - drag.rect.left) / Math.max(1, drag.rect.width) * W;
+    const my = (e.clientY - drag.rect.top) / Math.max(1, drag.rect.height) * H;
+    const halfW = Math.max(30, Math.abs(mx - drag.cx));
+    const halfH = Math.max(30, Math.abs(my - drag.cy));
+    drag.scale = clamp(Math.max(W / (2 * halfW), H / (2 * halfH)), 1, 3);
+  } else {
+    drag.cx += (e.clientX - drag.x0) * drag.px;
+    drag.cy += (e.clientY - drag.y0) * drag.px;
+    drag.x0 = e.clientX; drag.y0 = e.clientY;
+  }
+  // 本地钳制，和 editor._normalize 规则一致
+  const hw = W / (2 * drag.scale), hh = H / (2 * drag.scale);
+  drag.cx = clamp(drag.cx, hw, W - hw);
+  drag.cy = clamp(drag.cy, hh, H - hh);
+  paint();
+});
+
+async function commitDrag() {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  if (!d.moved) { paint(); return; }
+  setFocusDragVisual(false);
+  if (d.idx >= 0) {
+    await post("/api/zoom/move", {
+      proj, index: d.idx, cx: d.cx, cy: d.cy,
+      scale: d.handle ? d.scale : undefined,
+    });
+  } else {
+    const r = await post("/api/zoom/add", { proj, t: cur, cx: d.cx, cy: d.cy, scale: d.scale });
+    if (r && r.segments) selSeg = activeSeg(cur);
+  }
+  paint();
+}
+
+focusBox.addEventListener("pointerup", commitDrag);
+focusBox.addEventListener("pointercancel", commitDrag);
+
+overlay.addEventListener("dblclick", async (e) => {
+  if (!doc || mode !== "edit") return;
+  const rect = overlay.getBoundingClientRect();
+  const cx = (e.clientX - rect.left) / Math.max(1, rect.width) * doc.zoom.width;
+  const cy = (e.clientY - rect.top) / Math.max(1, rect.height) * doc.zoom.height;
+  await post("/api/zoom/add", { proj, t: cur, cx, cy, scale: 1.8 });
+  selSeg = activeSeg(cur);
+  renderTimeline();
+  updateSegPanel();
+});
+
+// ---------------------------------------------------------------- 时间轴交互
+let scrubbing = false;
+const trackEl = $("track");
+
+function timeFromEvent(e) {
+  const r = trackEl.getBoundingClientRect();
+  return clamp((e.clientX - r.left) / Math.max(1, r.width), 0, 1) * D();
+}
+
+trackEl.addEventListener("pointerdown", (e) => {
+  if (!doc) return;
+  scrubbing = true;
+  player.pause();
+  trackEl.setPointerCapture(e.pointerId);
+  seek(timeFromEvent(e));
+});
+trackEl.addEventListener("pointermove", (e) => { if (scrubbing) seek(timeFromEvent(e)); });
+trackEl.addEventListener("pointerup", () => { scrubbing = false; });
+trackEl.addEventListener("pointercancel", () => { scrubbing = false; });
+
+// ---------------------------------------------------------------- 侧栏
+function updateSegPanel() {
+  const i = selSeg >= 0 && doc ? selSeg : activeSeg(cur);
+  const seg = doc && i >= 0 ? doc.segments[i] : null;
+  if (!seg) {
+    $("segInfo").textContent = "当前时间不在任何缩放段内（拖动画面或双击新建）";
+    $("segScale").value = "";
+    $("segScale").disabled = true;
+    $("btnDelSeg").disabled = true;
+    return;
+  }
+  selSeg = i;
+  $("segInfo").innerHTML =
+    `段 ${i + 1}/${doc.segments.length} · ${seg.t0.toFixed(2)}s → ${seg.t1.toFixed(2)}s<br>` +
+    `中心 (${Math.round(seg.cx)}, ${Math.round(seg.cy)})`;
+  $("segScale").disabled = false;
+  $("segScale").value = seg.scale.toFixed(2);
+  $("btnDelSeg").disabled = false;
+}
+
+$("btnAddSeg").onclick = async () => {
+  if (!doc) return;
+  const f = frameAt(cur);
+  await post("/api/zoom/add", { proj, t: cur, cx: f[1], cy: f[2], scale: 1.8 });
+  selSeg = activeSeg(cur);
+  renderTimeline();
+  updateSegPanel();
+};
+
+$("btnDelSeg").onclick = async () => {
+  const i = selSeg >= 0 ? selSeg : activeSeg(cur);
+  if (!doc || i < 0) return;
+  selSeg = -1;
+  await post("/api/zoom/delete", { proj, index: i });
+  renderTimeline();
+  updateSegPanel();
+};
+
+$("segScale").onchange = async () => {
+  const i = selSeg >= 0 ? selSeg : activeSeg(cur);
+  const v = parseFloat($("segScale").value);
+  if (!doc || i < 0 || !isFinite(v)) return;
+  await post("/api/zoom/move", { proj, index: i, scale: v });
+  updateSegPanel();
+};
+
+// 参数改动 → 立即写回 project.json（350ms 防抖，避免拖数字时刷几十次）
+function queueSettingsSave() {
+  if (!doc) return;
+  doc.settings = {
+    padding: +$("padding").value, radius: +$("radius").value,
+    bgFrom: $("bgFrom").value, bgTo: $("bgTo").value, canvas: $("canvas").value,
+  };
+  if (!isFinite(doc.settings.padding) || !isFinite(doc.settings.radius)) return;
+  $("padVal").textContent = doc.settings.padding + "px";
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    const r = await post("/api/settings", { proj, ...doc.settings });
+    if (r && r.settings) { doc.settings = r.settings; updateUndo(); }
+    listSig = "";             // 成片过期标记会变
+  }, 350);
+}
+["padding", "radius", "bgFrom", "bgTo", "canvas"].forEach(id => {
+  $(id).addEventListener("change", queueSettingsSave);
+});
+
+// ---------------------------------------------------------------- 撤销
+async function undo() { if (doc && doc.canUndo) { const r = await post("/api/zoom/undo", { proj }); if (r) { applyDoc(r, true); } listSig = ""; } }
+async function redo() { if (doc && doc.canRedo) { const r = await post("/api/zoom/redo", { proj }); if (r) { applyDoc(r, true); } listSig = ""; } }
+$("btnUndo").onclick = undo;
+$("btnRedo").onclick = redo;
+
+// ---------------------------------------------------------------- 播放
+function togglePlay() {
+  if (!doc) return;
+  if (player.paused) player.play().catch(() => {}); else player.pause();
+}
+$("btnPlay").onclick = togglePlay;
+$("btnPrev").onclick = () => step(-1);
+$("btnNext").onclick = () => step(1);
+
+function step(n) {
+  player.pause();
+  seek(Math.round(cur * FPS() + n) / FPS());
+}
+
+player.onplay = () => { $("btnPlay").textContent = "❚❚"; };
+player.onpause = () => { $("btnPlay").textContent = "▶"; };
+player.ontimeupdate = () => { if (!scrubbing) { cur = player.currentTime; paint(); } };
+player.onended = () => { cur = D(); paint(); };
+
+let rafOn = true;
+function raf() {
+  if (!player.paused && !scrubbing) { cur = player.currentTime; paint(); }
+  if (rafOn) requestAnimationFrame(raf);
+}
+requestAnimationFrame(raf);
+
+window.addEventListener("resize", () => { syncOverlay(); paint(); });
+
+document.addEventListener("keydown", (e) => {
+  const tag = (e.target.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "select" || tag === "textarea") return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+    e.preventDefault();
+    e.shiftKey ? redo() : undo();
+    return;
+  }
+  if (e.key === " ") { e.preventDefault(); togglePlay(); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
+  else if (e.key === "Delete" || e.key === "Backspace") {
+    const i = selSeg >= 0 ? selSeg : activeSeg(cur);
+    if (i >= 0) { e.preventDefault(); $("btnDelSeg").onclick(); }
+  }
+});
+
+// ---------------------------------------------------------------- 预览模式
+$("btnMode").onclick = () => {
+  const p = S.projects.find(x => x.name === projName);
+  if (!p || !p.hasRender) return;
+  mode = mode === "edit" ? "render" : "edit";
+  $("btnMode").textContent = mode === "edit" ? "预览：原始" : "预览：成片";
+  player.pause();
+  setVideoSrc(mode === "edit" ? editSrc(p) : renderSrc(p), cur);
+  paint();
+};
+
+// ---------------------------------------------------------------- 任务
 function setBusy(b) {
-  $("btnZoom").disabled = b || !selected;
-  $("btnRender").disabled = b || !selected;
+  $("btnZoom").disabled = b || !proj;
+  $("btnRender").disabled = b || !proj;
+  $("btnRec").disabled = b && !(S.task && S.task.kind === "record");
 }
 
 function renderStatus() {
   const t = S.task;
   const running = !!(t && t.state === "running");
-  const badge = $("badge");
-  const btnRec = $("btnRec");
+  const badge = $("badge"), btnRec = $("btnRec");
 
   if (running) {
     badge.className = "badge run";
@@ -193,7 +686,6 @@ function renderStatus() {
       ? `${t.doneFrames}/${t.totalFrames} 帧 · ${t.elapsed}s`
       : `已运行 ${t.elapsed}s`;
     $("bar").style.width = (t.progress * 100).toFixed(1) + "%";
-    // 只有录制中才能点「停止」；渲染中就锁住按钮，避免并发任务
     if (t.kind === "record") {
       btnRec.textContent = "■ 停止录制"; btnRec.className = "primary"; btnRec.disabled = false;
     } else {
@@ -206,14 +698,30 @@ function renderStatus() {
     $("bar").style.width = t && t.state !== "error" ? "100%" : "0";
     btnRec.textContent = "● 开始录制"; btnRec.className = "danger"; btnRec.disabled = false;
   }
+  setBusy(running);
+  if (t && t.logTail && t.logTail.length) $("log").textContent = t.logTail.join("\n");
 
-  const busy = running;
-  $("btnZoom").disabled = busy || !selected;
-  $("btnRender").disabled = busy || !selected;
-
-  if (t && t.logTail && t.logTail.length) {
-    $("log").textContent = t.logTail.join("\n");
+  // 任务从 running 变成别的：autozoom 改了 zoom.json，要重新载入
+  const stateKey = t ? t.kind + ":" + t.state : "";
+  if (lastTaskState && lastTaskState !== stateKey && t && t.state !== "running") {
+    if (t.kind === "autozoom" || t.kind === "render") reloadAfterTask(t);
   }
+  lastTaskState = stateKey;
+}
+
+async function reloadAfterTask(t) {
+  listSig = "";
+  if (!proj) return;
+  if (t.kind === "render") {
+    const p = S.projects.find(x => x.name === projName);
+    const wasMode = mode;
+    if (p) { p.hasRender = true; p.renderStale = false; }
+    $("btnMode").disabled = false;
+    // 出片完成后如果正在看成片，直接换上新文件
+    if (wasMode === "render" && p) { setVideoSrc(renderSrc(p), cur); paint(); }
+  }
+  await loadDoc();
+  $("log").textContent = (doc ? "" : "") + (t.error || "完成：" + t.label);
 }
 
 async function poll() {
@@ -221,32 +729,32 @@ async function poll() {
     const r = await fetch("/api/status");
     S = await r.json();
     renderList();
-    // 首次有项目 / 录制完成新项目出现时，自动选中最新一条
-    if (!selected && S.projects.length) select(S.projects[0]);
+    if (!projName && S.projects.length) select(S.projects[0]);
     renderStatus();
   } catch (e) {
     $("badge").className = "badge err";
     $("badge").textContent = "后端断开";
   }
-  if (polling) setTimeout(poll, 800);
+  setTimeout(poll, 800);
 }
+
+function toast(msg) { $("log").textContent = msg; }
 
 async function post(path, body) {
   const r = await fetch(path, {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {})
   });
-  const j = await r.json();
-  if (!r.ok) { $("log").textContent = "错误: " + (j.error || r.status); }
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) { toast("错误: " + (j.error || r.status)); return null; }
+  if (j && j.settings && j.zoom) applyDoc(j, false);   // 编辑类接口都返回完整状态
   return j;
 }
 
 $("btnRec").onclick = async () => {
   const t = S.task;
-  if (t && t.state === "running" && t.kind === "record") {
-    await post("/api/record/stop");
-    return;
-  }
+  if (t && t.state === "running" && t.kind === "record") { await post("/api/record/stop"); return; }
   const dur = $("duration").value;
   await post("/api/record/start", {
     display: +$("display").value, fps: +$("fps").value,
@@ -255,23 +763,18 @@ $("btnRec").onclick = async () => {
 };
 
 $("btnZoom").onclick = async () => {
-  if (!selected) return;
-  await post("/api/autozoom", { proj: `recordings/${selected}` });
+  if (!proj) return;
+  listSig = "";
+  await post("/api/autozoom", { proj });
 };
 
 $("btnRender").onclick = async () => {
-  if (!selected) return;
+  if (!proj || !doc) return;
+  const s = doc.settings;
   await post("/api/render", {
-    proj: `recordings/${selected}`,
-    padding: +$("padding").value,
-    radius: +$("radius").value,
-    bgFrom: $("bgFrom").value,
-    bgTo: $("bgTo").value,
-    canvas: $("canvas").value || null,
-    jobs: 1
+    proj, padding: s.padding, radius: s.radius,
+    bgFrom: s.bgFrom, bgTo: s.bgTo, canvas: s.canvas || null, jobs: 1
   });
-  // 出片完成后自动刷新预览
-  setTimeout(() => { const p = S.projects.find(x => x.name === selected); if (p) select(p); }, 1500);
 };
 
 poll();

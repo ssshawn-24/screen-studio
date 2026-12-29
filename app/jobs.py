@@ -47,6 +47,12 @@ def _list_projects() -> list[dict]:
             continue
         media = d / "media" / rec["id"]
         render = d / "render.mp4"
+        zoom = d / "zoom.json"
+        # 成片是否过期：编译期输入（设置/缩放轨迹）比 render.mp4 新，说明改了参数没重出
+        stale = False
+        if render.exists():
+            rmt = render.stat().st_mtime
+            stale = any(p.exists() and p.stat().st_mtime > rmt for p in (proj_json, zoom))
         out.append({
             "name": d.name,
             "path": str(d),
@@ -56,8 +62,9 @@ def _list_projects() -> list[dict]:
             "durationUs": rec.get("durationUs", 0),
             "eventCount": rec.get("eventCount", 0),
             "createdUnix": rec.get("createdUnix") or meta.get("createdUnix", 0),
-            "hasZoom": (d / "zoom.json").exists(),
+            "hasZoom": zoom.exists(),
             "hasRender": render.exists(),
+            "renderStale": stale,
             "renderSize": render.stat().st_size if render.exists() else 0,
             "videoReady": (media / "video.mkv").exists(),
         })

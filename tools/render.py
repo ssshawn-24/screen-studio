@@ -333,10 +333,14 @@ def main() -> int:
     vs = rec["source"]["virtualScreen"]
     src_w, src_h = vs["w"], vs["h"]
 
-    if a.canvas:
-        cw0, ch0 = (int(v) for v in a.canvas.lower().split("x"))
+    # 画布：命令行 > project.json settings.canvas > 录制分辨率
+    # （界面把"输出画布"也写进了 settings，这样刷新页面不会丢）
+    canvas = a.canvas or settings.get("canvas") or ""
+    if canvas:
+        cw0, ch0 = (int(v) for v in canvas.lower().split("x"))
     else:
         cw0, ch0 = src_w, src_h
+    a.canvas = canvas or None          # 分段并行的子进程要拿到同一个值
     pad = a.padding if a.padding is not None else settings.get("padding", 96)
     radius = a.radius if a.radius is not None else settings.get("radius", 24)
     bgc = settings.get("background", {})

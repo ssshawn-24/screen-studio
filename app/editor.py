@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""editor —— 编辑态：设置写回 project.json，焦点框写回 zoom.json，带 undo/redo。
+
+三条设计决定：
+
+1. **改参数 = 改文件**。UI 上的 padding/radius/背景色不止是"这一次渲染的 CLI 参数"，
+   否则刷新页面就丢。它们直接落进 `project.json.settings`，`render.py` 本来就优先读
+   这里作为缺省值，所以界面状态、渲染参数、磁盘内容永远是同一份。
+2. **焦点框只改 `segments`，`frames` 一律重算**。`frames` 是弹簧平滑后的逐帧查表结果，
+   是派生物；手工拖动后重新跑一遍 `spring_track + sample_track`（2400 步/10s，微秒级）
+   才能保证"手改的中心点"和渲染出的运动一样平滑，且不会出现两份真相。
+3. **undo/redo 用整体快照**。一份快照只有 settings(几个标量) + segments(通常 1~8 项)，
+   序列化后不到 1 KB，深度拷贝的代价可以忽略；换来的是任何编辑都天然可撤销，
+   不用为每种操作写逆操作。
+
+写入一律 `os.replace` 原子替换：渲染进程随时可能在读这两个文件。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT / "tools"
+if str(TOOLS) not in sys.path:           # autozoom 与 render 同目录，直接复用其算法
+    sys.path.insert(0, str(TOOLS))
+
+import autozoom  # noqa: E402
+
+MAX_HISTORY = 64
+MIN_SCALE, MAX_SCALE = 1.0, 3.0
+MIN_SEG, MAX_SEG = 0.2, 600.0            # 单段时长的合理区间（秒）
+DEFAULT_NEW_SCALE = 1.8
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
+
+def _hex(v, fallback: str) -> str:
+    s = str(v or "").strip()
+    if len(s) == 7 and s[0] == "#":
+        try:
+            int(s[1:], 16)
+            return s.lower()
+        except ValueError:
+            pass
+    return fallback
+
+
+def _write_json(path: Path, obj, indent: int | None) -> None:
+    """indent=None 写紧凑格式（zoom.json 的 frames 有几百项，缩进会让文件大 3 倍）。"""
+    text = json.dumps(obj, ensure_ascii=False, indent=indent,
+                      separators=None if indent else (",", ":"))
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class Doc:
+    """一份 .ssproj 的编辑态。所有方法都要求在 self.lock 内调用。"""
+
+    def __init__(self, proj_dir: Path):
+        self.dir = proj_dir
+        self.lock = threading.RLock()
+        self.pj_path = proj_dir / "project.json"
+        self.zoom_path = proj_dir / "zoom.json"
+        self._load()
+
+    def _load(self) -> None:
+        self.pj = json.loads(self.pj_path.read_text(encoding="utf-8"))
+        rec = self.pj["recordings"][0]
+        vs = rec["source"]["virtualScreen"]
+        self.w, self.h = int(vs["w"]), int(vs["h"])
+        self.duration = max(0.0, rec.get("durationUs", 0) / 1e6)
+
+        if self.zoom_path.exists():
+            try:
+                self.zoom = json.loads(self.zoom_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                self.zoom = {}
+        else:
+            self.zoom = {}
+        self.zoom.setdefault("fps", 60)
+        self.zoom.setdefault("durationUs", int(self.duration * 1e6))
+        self.zoom.setdefault("width", self.w)
+        self.zoom.setdefault("height", self.h)
+        self.zoom.setdefault("segments", [])
+        self.zoom.setdefault("frames", [])
+        # zoom.json 里可能记着与 project.json 不一致的分辨率（换过显示器），以项目为准
+        self.zoom["width"], self.zoom["height"] = self.w, self.h
+        self.segments: list[dict] = self.zoom["segments"]
+
+        self._undo: list[dict] = []
+        self._redo: list[dict] = []
+        self._mt = self._mtimes()
+        if not self.zoom["frames"]:
+            # 没有 zoom.json 也能编辑：先按"全画面不缩放"生成一帧表
+            self._rebuild_frames()
+
+    # -- 快照 --------------------------------------------------------------
+
+    def _snap(self) -> dict:
+        return {
+            "settings": copy.deepcopy(self.pj.get("settings", {})),
+            "segments": copy.deepcopy(self.segments),
+        }
+
+    def _push(self) -> None:
+        self._undo.append(self._snap())
+        if len(self._undo) > MAX_HISTORY:
+            del self._undo[0]
+        self._redo.clear()
+
+    def _restore(self, snap: dict) -> None:
+        self.pj["settings"] = copy.deepcopy(snap["settings"])
+        self.segments = copy.deepcopy(snap["segments"])
+        self._persist()
+
+    # -- 派生 --------------------------------------------------------------
+
+    def _rebuild_frames(self) -> None:
+        """segments -> 240Hz 弹簧积分 -> 逐帧 viewport 查表。"""
+        fps = int(self.zoom.get("fps") or 60)
+        if self.duration <= 0:
+            frames = []
+        else:
+            track = autozoom.spring_track(self.segments, self.duration, self.w, self.h)
+            frames = autozoom.sample_track(track, self.duration, fps)
+        self.zoom.update({
+            "fps": fps,
+            "durationUs": int(self.duration * 1e6),
+            "width": self.w,
+            "height": self.h,
+            "segments": self.segments,
+            "frames": frames,
+        })
+
+    def _persist(self) -> None:
+        self._rebuild_frames()
+        _write_json(self.pj_path, self.pj, indent=2)
+        _write_json(self.zoom_path, self.zoom, indent=None)
+        self._mt = self._mtimes()
+
+    # -- 外部改动 ----------------------------------------------------------
+
+    def _mtimes(self) -> tuple:
+        def mt(p: Path) -> int:
+            try:
+                return p.stat().st_mtime_ns
+            except OSError:
+                return 0
+        return (mt(self.pj_path), mt(self.zoom_path))
+
+    def externally_changed(self) -> bool:
+        """autozoom.py / render.py 之类的命令行工具可能在服务活着时改了这两个文件。"""
+        return self._mtimes() != self._mt
+
+    def reload(self) -> None:
+        """按磁盘内容重建编辑态（autozoom 之后必须这样做，它是新的基线）。"""
+        self._load()
+
+    # -- 读 ----------------------------------------------------------------
+
+    def ui_settings(self) -> dict:
+        s = self.pj.get("settings", {})
+        bg = s.get("background", {}) or {}
+        return {
+            "padding": int(s.get("padding", 96)),
+            "radius": int(s.get("radius", 24)),
+            "bgFrom": _hex(bg.get("from"), "#1a1a2e"),
+            "bgTo": _hex(bg.get("to"), "#0f3460"),
+            "canvas": str(s.get("canvas") or ""),
+        }
+
+    def state(self, with_frames: bool = True) -> dict:
+        zoom = self.zoom
+        if not with_frames:
+            zoom = {k: v for k, v in zoom.items() if k != "frames"}
+        return {
+            "settings": self.ui_settings(),
+            "segments": self.segments,
+            "zoom": zoom,
+            "durationUs": int(self.duration * 1e6),
+            "width": self.w,
+            "height": self.h,
+            "canUndo": bool(self._undo),
+            "canRedo": bool(self._redo),
+            "historyDepth": len(self._undo),
+        }
+
+    # -- 写：设置 ----------------------------------------------------------
+
+    def set_settings(self, patch: dict) -> bool:
+        s = self.pj.setdefault("settings", {})
+        bg = s.setdefault("background", {"kind": "gradient"})
+        cur = self.ui_settings()
+
+        new = {
+            "padding": int(_clamp(int(patch.get("padding", cur["padding"])), 0, 400)),
+            "radius": int(_clamp(int(patch.get("radius", cur["radius"])), 0, 120)),
+            "bgFrom": _hex(patch.get("bgFrom"), cur["bgFrom"]),
+            "bgTo": _hex(patch.get("bgTo"), cur["bgTo"]),
+            "canvas": str(patch.get("canvas", cur["canvas"]) or ""),
+        }
+        if new == cur:
+            return False
+
+        self._push()
+        s["padding"] = new["padding"]
+        s["radius"] = new["radius"]
+        bg["kind"] = bg.get("kind", "gradient")
+        bg["from"] = new["bgFrom"]
+        bg["to"] = new["bgTo"]
+        if new["canvas"]:
+            s["canvas"] = new["canvas"]
+        else:
+            s.pop("canvas", None)
+        self._persist()
+        return True
+
+    # -- 写：焦点框 --------------------------------------------------------
+
+    def _seg_bounds(self, scale: float) -> tuple[float, float]:
+        k = 2.0 * max(scale, 1e-6)
+        return self.w / k, self.h / k
+
+    def _normalize(self, cx: float, cy: float, scale: float) -> tuple[float, float, float]:
+        """把中心点钳到"视口不越界"的范围内——与 render.py / spring_track 的钳制一致。"""
+        scale = round(_clamp(float(scale), MIN_SCALE, MAX_SCALE), 4)
+        half_w, half_h = self._seg_bounds(scale)
+        cx = round(_clamp(float(cx), half_w, self.w - half_w), 2)
+        cy = round(_clamp(float(cy), half_h, self.h - half_h), 2)
+        return cx, cy, scale
+
+    def move_segment(self, idx: int, cx=None, cy=None, scale=None) -> bool:
+        if not (0 <= idx < len(self.segments)):
+            return False
+        seg = self.segments[idx]
+        ncx, ncy, nsc = self._normalize(
+            seg["cx"] if cx is None else cx,
+            seg["cy"] if cy is None else cy,
+            seg["scale"] if scale is None else scale,
+        )
+        if (ncx, ncy, nsc) == (seg["cx"], seg["cy"], seg["scale"]):
+            return False
+        self._push()
+        seg.update({"cx": ncx, "cy": ncy, "scale": nsc})
+        self._persist()
+        return True
+
+    def add_segment(self, t: float, cx: float, cy: float,
+                    scale: float = DEFAULT_NEW_SCALE, span: float = 1.2) -> int:
+        t = _clamp(float(t), 0.0, self.duration)
+        span = _clamp(float(span), MIN_SEG, MAX_SEG)
+        t0 = max(0.0, t - span * 0.4)
+        t1 = min(self.duration, max(t0 + MIN_SEG, t + span * 0.6))
+        ncx, ncy, nsc = self._normalize(cx, cy, scale)
+        seg = {"t0": round(t0, 3), "t1": round(t1, 3),
+               "cx": ncx, "cy": ncy, "scale": nsc, "hits": 1, "manual": True}
+        self._push()
+        pos = len(self.segments)
+        for i, s in enumerate(self.segments):
+            if s["t0"] > seg["t0"]:
+                pos = i
+                break
+        self.segments.insert(pos, seg)
+        self._persist()
+        return pos
+
+    def delete_segment(self, idx: int) -> bool:
+        if not (0 <= idx < len(self.segments)):
+            return False
+        self._push()
+        del self.segments[idx]
+        self._persist()
+        return True
+
+    # -- 撤销 --------------------------------------------------------------
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        self._redo.append(self._snap())
+        self._restore(self._undo.pop())
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo:
+            return False
+        self._undo.append(self._snap())
+        self._restore(self._redo.pop())
+        return True
+
+
+class Editor:
+    """按项目路径缓存 Doc，避免每次请求重读 project.json / zoom.json。"""
+
+    def __init__(self) -> None:
+        self._docs: dict[str, Doc] = {}
+        self._lock = threading.Lock()
+
+    def doc(self, proj_dir: Path) -> Doc:
+        key = str(proj_dir.resolve())
+        with self._lock:
+            d = self._docs.get(key)
+            if d is None:
+                d = Doc(proj_dir)
+                self._docs[key] = d
+            elif d.externally_changed():
+                # autozoom.py 之类的外部工具改了 zoom.json：重载并丢弃旧历史
+                d.reload()
+            return d
+
+    def drop(self, proj_dir: Path) -> None:
+        """项目被重新录制（同名目录换了内容）时丢掉缓存。"""
+        with self._lock:
+            self._docs.pop(str(proj_dir.resolve()), None)
