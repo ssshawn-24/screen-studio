@@ -32,6 +32,7 @@ if str(TOOLS) not in sys.path:           # autozoom 与 render 同目录，直�
     sys.path.insert(0, str(TOOLS))
 
 import autozoom  # noqa: E402
+import cursorfx  # noqa: E402
 
 MAX_HISTORY = 64
 MIN_SCALE = 1.0
@@ -158,6 +159,7 @@ class Doc:
         # zoom.json 里可能记着与 project.json 不一致的分辨率（换过显示器），以项目为准
         self.zoom["width"], self.zoom["height"] = self.w, self.h
         self.segments: list[dict] = self.zoom["segments"]
+        self._load_cursor(rec, vs)
 
         self._undo: list[dict] = []
         self._redo: list[dict] = []
@@ -165,6 +167,39 @@ class Doc:
         if not self.zoom["frames"]:
             # 没有 zoom.json 也能编辑：先按"全画面不缩放"生成一帧表
             self._rebuild_frames()
+
+    def _load_cursor(self, rec: dict, vs: dict) -> None:
+        """从 events.bin 读出预览用光标轨迹与点击事件，供前端在原始画面上实时叠画。"""
+        fps = int(self.zoom.get("fps") or 60)
+        self._cursor_fps = fps
+        self._cursor_track: list = []
+        self._cursor_clicks: list = []
+        ev_rel = (rec.get("media") or {}).get("events") or ""
+        if not ev_rel:
+            return
+        ev_path = self.dir / ev_rel
+        if not ev_path.is_file():
+            return
+        try:
+            vt0 = rec.get("videoT0Us") or rec.get("captureStartUs") or 0
+            dur = max(self.duration, (self.zoom.get("durationUs") or 0) / 1e6)
+            if dur <= 0:
+                return
+            track, clicks = cursorfx.load_track(
+                str(ev_path), vt0, dur, fps,
+                (int(vs.get("x", 0)), int(vs.get("y", 0))), self.w, self.h,
+            )
+            self._cursor_track = [
+                [round(c[0], 1), round(c[1], 1), 1 if c[2] else 0] if c else None
+                for c in track
+            ]
+            self._cursor_clicks = [
+                [round(ct, 3), round(cx, 1), round(cy, 1)]
+                for (ct, cx, cy) in clicks
+            ]
+        except Exception:                           # noqa: BLE001
+            self._cursor_track = []
+            self._cursor_clicks = []
 
     # -- 快照 --------------------------------------------------------------
 
@@ -285,6 +320,11 @@ class Doc:
             "settings": self.ui_settings(),
             "segments": self.segments,
             "zoom": zoom,
+            "cursor": {
+                "fps": self._cursor_fps,
+                "track": self._cursor_track if with_frames else [],
+                "clicks": self._cursor_clicks,
+            },
             "durationUs": int(self.duration * 1e6),
             "width": self.w,
             "height": self.h,

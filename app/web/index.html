@@ -54,6 +54,16 @@
   #focus i[data-h=sw] { left: 0; top: 100%; cursor: nesw-resize; }
   #focus i[data-h=se] { left: 100%; top: 100%; cursor: nwse-resize; }
   #focus.off i { display: none; }
+  #cursorLayer { position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
+  #cursorSvg {
+    position: absolute; display: none; pointer-events: none;
+    filter: drop-shadow(1px 2px 2px rgba(0, 0, 0, .45));
+    will-change: left, top;
+  }
+  .click-ring {
+    position: absolute; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .9);
+    transform: translate(-50%, -50%); pointer-events: none; display: none;
+  }
   .empty { color: var(--dim); text-align: center; }
   .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
              border-top: 1px solid var(--line); }
@@ -137,7 +147,10 @@
     <video id="player" playsinline style="display:none"></video>
     <div id="overlay"><div id="focus" class="off">
       <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
-    </div></div>
+    </div><div id="cursorLayer"><div id="clickRings"></div><svg id="cursorSvg" viewBox="0 0 72 100" aria-hidden="true">
+      <polygon points="4.3,0 4.3,96 20.9,71 31.7,100 42.5,90 32.4,62 51.8,62"
+               fill="#141416" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round"/>
+    </svg></div></div>
     <div id="empty" class="empty">
       还没有选中录制<br><span style="font-size:11px">点右上角「开始录制」，或从左侧选一个项目</span>
     </div>
@@ -273,6 +286,13 @@
 <script>
 const $ = (id) => document.getElementById(id);
 const player = $("player"), overlay = $("overlay"), focusBox = $("focus");
+const cursorSvg = $("cursorSvg"), clickRings = $("clickRings");
+const ringPool = Array.from({ length: 6 }, () => {
+  const el = document.createElement("div");
+  el.className = "click-ring";
+  clickRings.appendChild(el);
+  return el;
+});
 
 let S = { task: null, projects: [] };
 let projName = null;      // rec-20261229-105010.ssproj
@@ -580,6 +600,63 @@ function paintBox(cx, cy, scale, off) {
   focusBox.classList.toggle("off", !!off);
 }
 
+function paintCursor(t) {
+  const curData = doc && doc.cursor;
+  const track = curData && curData.track;
+  const W = doc ? doc.width : 0, H = doc ? doc.height : 0;
+  const ow = overlay.clientWidth || 0, oh = overlay.clientHeight || 0;
+  if (!track || !track.length || W <= 0 || H <= 0 || ow <= 0 || oh <= 0) {
+    cursorSvg.style.display = "none";
+    for (const el of ringPool) el.style.display = "none";
+    return;
+  }
+  const cfps = curData.fps || FPS();
+  const idx = clamp(t * cfps, 0, track.length - 1);
+  const i0 = Math.floor(idx), i1 = Math.min(track.length - 1, i0 + 1);
+  const f = idx - i0;
+  const a = track[i0], b = track[i1];
+  let cx = 0, cy = 0, vis = false;
+  if (a && a[2]) {
+    if (b && b[2] && i1 > i0) {
+      cx = a[0] + (b[0] - a[0]) * f;
+      cy = a[1] + (b[1] - a[1]) * f;
+    } else {
+      cx = a[0]; cy = a[1];
+    }
+    vis = cx >= -40 && cx <= W + 40 && cy >= -40 && cy <= H + 40;
+  }
+  if (vis) {
+    const ch = Math.max(14, 44 * (oh / H));
+    cursorSvg.style.display = "block";
+    cursorSvg.style.height = ch.toFixed(1) + "px";
+    cursorSvg.style.width = (ch * 0.72).toFixed(1) + "px";
+    cursorSvg.style.left = (cx / W * 100) + "%";
+    cursorSvg.style.top = (cy / H * 100) + "%";
+  } else {
+    cursorSvg.style.display = "none";
+  }
+
+  // 点击脉冲波纹（与 cursorfx.click_pulse 一致：0.32s 扩散淡出）
+  const clicks = curData.clicks || [];
+  let used = 0;
+  const scaleK = ow / W;
+  for (let i = 0; i < clicks.length && used < ringPool.length; i++) {
+    const age = t - clicks[i][0];
+    if (age < 0 || age > 0.32) continue;
+    const k = age / 0.32;
+    const rPx = (10 + 34 * k) * scaleK;
+    const el = ringPool[used++];
+    el.style.display = "block";
+    el.style.left = (clicks[i][1] / W * 100) + "%";
+    el.style.top = (clicks[i][2] / H * 100) + "%";
+    el.style.width = (rPx * 2).toFixed(1) + "px";
+    el.style.height = (rPx * 2).toFixed(1) + "px";
+    el.style.borderWidth = Math.max(1.5, (2 + 3 * k) * scaleK).toFixed(1) + "px";
+    el.style.opacity = (0.85 * Math.pow(1 - k, 1.4)).toFixed(3);
+  }
+  for (let i = used; i < ringPool.length; i++) ringPool[i].style.display = "none";
+}
+
 function paint() {
   if (!doc) return;
   const editing = mode === "edit";
@@ -591,6 +668,7 @@ function paint() {
       const f = frameAt(cur);
       paintBox(f[1], f[2], f[3], activeSeg(cur) < 0);
     }
+    paintCursor(cur);
   }
   paintPlayhead();
   const f = frameAt(cur);

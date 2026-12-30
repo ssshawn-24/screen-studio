@@ -285,20 +285,36 @@ def main() -> int:
     a = ap.parse_args()
 
     check_tools(require_ffmpeg=not a.no_ffmpeg)
-    clean()
-    out = run_pyinstaller()
-    if not a.no_ffmpeg:
-        copy_ffmpeg(out)
-    write_launcher(out)
-    if not a.no_smoke:
-        smoke(out)
-    size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 1048576
-    log(f"目录 {out}  {size:.0f} MiB")
-    if not a.no_zip:
-        z = make_zip(out)
-        log(f"压缩包 {z}  {z.stat().st_size / 1048576:.0f} MiB")
-    if not a.keep_build:
-        shutil.rmtree(ROOT / "build", ignore_errors=True)
+    # 重打包时保留 dist/screen-studio/recordings/ 里的历史录制，避免误删用户录像
+    rec_src = DIST / APP_NAME / "recordings"
+    rec_bak = None
+    if rec_src.is_dir() and any(rec_src.iterdir()):
+        rec_bak = ROOT / ".build_rec_bak"
+        if rec_bak.exists():
+            shutil.rmtree(rec_bak, ignore_errors=True)
+        shutil.move(str(rec_src), str(rec_bak))
+        log(f"暂存已有录像目录 -> {rec_bak}")
+    try:
+        clean()
+        out = run_pyinstaller()
+        if not a.no_ffmpeg:
+            copy_ffmpeg(out)
+        write_launcher(out)
+        if not a.no_smoke:
+            smoke(out)
+        size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file()) / 1048576
+        log(f"目录 {out}  {size:.0f} MiB")
+        if not a.no_zip:
+            z = make_zip(out)
+            log(f"压缩包 {z}  {z.stat().st_size / 1048576:.0f} MiB")
+        if not a.keep_build:
+            shutil.rmtree(ROOT / "build", ignore_errors=True)
+    finally:
+        if rec_bak and rec_bak.is_dir():
+            dst = DIST / APP_NAME / "recordings"
+            if (DIST / APP_NAME).is_dir() and not dst.exists():
+                shutil.move(str(rec_bak), str(dst))
+                log(f"已恢复录像目录 -> {dst}")
     return 0
 
 
