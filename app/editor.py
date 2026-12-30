@@ -91,6 +91,41 @@ def _motion_blur(v) -> tuple[bool, float]:
     return bool(v), 0.5
 
 
+def _cursor_ui(src) -> dict:
+    c = src if isinstance(src, dict) else {}
+    try:
+        sz = _clamp(float(c.get("size", 1.0)), 0.5, 2.0)
+    except (TypeError, ValueError):
+        sz = 1.0
+    return {
+        "visible": bool(c.get("visible", True)),
+        "size": round(sz, 2),
+        "smooth": bool(c.get("smooth", True)),
+        "clickPulse": bool(c.get("clickPulse", True)),
+    }
+
+
+def _trim_ui(src, duration: float) -> dict:
+    tr = src if isinstance(src, dict) else {}
+    dur = max(0.0, float(duration))
+    if dur <= 0.0:
+        return {"start": 0.0, "end": 0.0}
+    try:
+        s = float(tr.get("start") or 0.0)
+    except (TypeError, ValueError):
+        s = 0.0
+    try:
+        e = float(tr.get("end") or 0.0)
+    except (TypeError, ValueError):
+        e = 0.0
+    min_span = min(0.3, dur)
+    s = _clamp(s, 0.0, max(0.0, dur - min_span))
+    if e <= 0.0 or e > dur:
+        e = dur
+    e = _clamp(e, min(dur, s + min_span), dur)
+    return {"start": round(s, 3), "end": round(e, 3)}
+
+
 def _audio_ui(src: dict | None) -> dict:
     src = src or {}
     out = {}
@@ -148,6 +183,10 @@ class Doc:
                 raw = [zw, zh]
         aw, ah = autozoom.parse_aspect(raw)
         self.aspect = [aw, ah] if aw and ah else None
+        self.zoom_mode = autozoom.normalize_mode(
+            ((self.pj.get("settings") or {}).get("zoom") or {}).get("mode")
+            or self.zoom.get("mode")
+        )
         self.fit_w, self.fit_h = autozoom.fit_size(self.w, self.h, aw, ah)
         self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
         self.zoom.setdefault("fps", 60)
@@ -169,11 +208,13 @@ class Doc:
             self._rebuild_frames()
 
     def _load_cursor(self, rec: dict, vs: dict) -> None:
-        """从 events.bin 读出预览用光标轨迹与点击事件，供前端在原始画面上实时叠画。"""
+        """从 events.bin 读出预览用光标轨迹（原始 + 平滑双缓存）与点击事件。"""
         fps = int(self.zoom.get("fps") or 60)
         self._cursor_fps = fps
         self._cursor_track: list = []
+        self._cursor_smooth_track: list = []
         self._cursor_clicks: list = []
+        self._cursor_samples: list[tuple[float, float, float]] = []
         ev_rel = (rec.get("media") or {}).get("events") or ""
         if not ev_rel:
             return
@@ -189,9 +230,17 @@ class Doc:
                 str(ev_path), vt0, dur, fps,
                 (int(vs.get("x", 0)), int(vs.get("y", 0))), self.w, self.h,
             )
+            smooth = cursorfx.smooth_track(track, fps=fps)
             self._cursor_track = [
                 [round(c[0], 1), round(c[1], 1), 1 if c[2] else 0] if c else None
                 for c in track
+            ]
+            self._cursor_smooth_track = [
+                [round(c[0], 1), round(c[1], 1), 1 if c[2] else 0] if c else None
+                for c in smooth
+            ]
+            self._cursor_samples = [
+                (i / fps, c[0], c[1]) for i, c in enumerate(track) if c
             ]
             self._cursor_clicks = [
                 [round(ct, 3), round(cx, 1), round(cy, 1)]
@@ -199,7 +248,9 @@ class Doc:
             ]
         except Exception:                           # noqa: BLE001
             self._cursor_track = []
+            self._cursor_smooth_track = []
             self._cursor_clicks = []
+            self._cursor_samples = []
 
     # -- 快照 --------------------------------------------------------------
 
@@ -208,6 +259,7 @@ class Doc:
             "settings": copy.deepcopy(self.pj.get("settings", {})),
             "segments": copy.deepcopy(self.segments),
             "aspect": copy.deepcopy(self.aspect),
+            "zoom_mode": self.zoom_mode,
         }
 
     def _push(self) -> None:
@@ -226,6 +278,10 @@ class Doc:
             raw = ((self.pj.get("settings") or {}).get("zoom") or {}).get("aspect")
         aw, ah = autozoom.parse_aspect(raw)
         self.aspect = [aw, ah] if aw and ah else None
+        self.zoom_mode = autozoom.normalize_mode(
+            snap.get("zoom_mode")
+            or ((self.pj.get("settings") or {}).get("zoom") or {}).get("mode")
+        )
         self.fit_w, self.fit_h = autozoom.fit_size(self.w, self.h, aw, ah)
         self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
         self._persist()
@@ -233,13 +289,16 @@ class Doc:
     # -- 派生 --------------------------------------------------------------
 
     def _rebuild_frames(self) -> None:
-        """segments -> 240Hz 弹簧积分 -> 逐帧 viewport 查表。"""
+        """segments -> 240Hz 弹簧积分（含非手动段死区跟焦）-> 逐帧 viewport 查表。"""
         fps = int(self.zoom.get("fps") or 60)
         if self.duration <= 0:
             frames = []
         else:
-            track = autozoom.spring_track(self.segments, self.duration,
-                                          self.w, self.h, self.fit_w, self.fit_h)
+            track = autozoom.spring_track(
+                self.segments, self.duration,
+                self.w, self.h, self.fit_w, self.fit_h,
+                cursor=self._cursor_samples, mode=self.zoom_mode,
+            )
             frames = autozoom.sample_track(track, self.duration, fps)
         self.zoom.update({
             "fps": fps,
@@ -248,6 +307,7 @@ class Doc:
             "height": self.h,
             # 取景比例写成用户选的那个比值；跟随录制时就是源画面比例
             "aspect": list(self.aspect) if self.aspect else [self.w, self.h],
+            "mode": self.zoom_mode,
             "segments": self.segments,
             "frames": frames,
         })
@@ -289,8 +349,11 @@ class Doc:
             "bgTo": _hex(bg.get("to"), "#0f3460"),
             "canvas": str(s.get("canvas") or ""),
             "aspect": _aspect_str(self.aspect),
+            "zoomMode": self.zoom_mode,
             "motionBlur": mb_on,
             "blurStrength": mb_strength,
+            "cursor": _cursor_ui(s.get("cursor")),
+            "trim": _trim_ui(s.get("trim"), self.duration),
             "audio": _audio_ui(s.get("audio")),
         }
 
@@ -316,13 +379,17 @@ class Doc:
         rec = self.pj["recordings"][0]
         tracks = ((rec.get("audio") or {}).get("tracks") or [])
         canvas, content = self.frame_geom()
+        ui_s = self.ui_settings()
+        cur_track = (self._cursor_smooth_track
+                     if ui_s["cursor"]["smooth"] and self._cursor_smooth_track
+                     else self._cursor_track)
         return {
-            "settings": self.ui_settings(),
+            "settings": ui_s,
             "segments": self.segments,
             "zoom": zoom,
             "cursor": {
                 "fps": self._cursor_fps,
-                "track": self._cursor_track if with_frames else [],
+                "track": cur_track if with_frames else [],
                 "clicks": self._cursor_clicks,
             },
             "durationUs": int(self.duration * 1e6),
@@ -334,6 +401,7 @@ class Doc:
             "fitH": round(self.fit_h, 3),
             "minScale": MIN_SCALE,
             "maxScale": round(self.max_scale, 4),
+            "minViewPx": autozoom.MIN_VIEW_PX,
             "canvas": canvas,
             "content": content,
             "audioTracks": [{
@@ -363,6 +431,16 @@ class Doc:
                 audio_new[kind].update(part)
         audio_new = _audio_ui(audio_new)
 
+        cursor_new = copy.deepcopy(cur["cursor"])
+        if isinstance(patch.get("cursor"), dict):
+            cursor_new.update(patch["cursor"])
+        cursor_new = _cursor_ui(cursor_new)
+
+        trim_new = copy.deepcopy(cur["trim"])
+        if isinstance(patch.get("trim"), dict):
+            trim_new.update(patch["trim"])
+        trim_new = _trim_ui(trim_new, self.duration)
+
         new = {
             "padding": int(_clamp(int(patch.get("padding", cur["padding"])), 0, 400)),
             "radius": int(_clamp(int(patch.get("radius", cur["radius"])), 0, 120)),
@@ -370,9 +448,12 @@ class Doc:
             "bgTo": _hex(patch.get("bgTo"), cur["bgTo"]),
             "canvas": str(patch.get("canvas", cur["canvas"]) or ""),
             "aspect": _aspect_str(autozoom.parse_aspect(patch.get("aspect", cur["aspect"]))),
+            "zoomMode": autozoom.normalize_mode(patch.get("zoomMode", cur["zoomMode"])),
             "motionBlur": bool(patch.get("motionBlur", cur["motionBlur"])),
             "blurStrength": round(_clamp(float(patch.get("blurStrength",
                                                         cur["blurStrength"])), 0.0, 1.0), 2),
+            "cursor": cursor_new,
+            "trim": trim_new,
             "audio": audio_new,
         }
         if new == cur:
@@ -390,14 +471,22 @@ class Doc:
             s.pop("canvas", None)
         if new["aspect"] != cur["aspect"]:
             self._set_aspect(new["aspect"])
+        self.zoom_mode = new["zoomMode"]
         zoom_s = s.setdefault("zoom", {})
         if self.aspect:
             zoom_s["aspect"] = self.aspect
         else:
-            s.pop("zoom", None)
+            zoom_s.pop("aspect", None)
+        zoom_s["mode"] = self.zoom_mode
         # motionBlur 落盘成对象：布尔形式是 P3 的占位，读的时候两种都认
         s["motionBlur"] = {"enabled": new["motionBlur"],
                            "strength": new["blurStrength"]}
+        c_old = s.get("cursor") if isinstance(s.get("cursor"), dict) else {}
+        s["cursor"] = {**c_old, **new["cursor"]}
+        if new["trim"]["start"] <= 0.001 and new["trim"]["end"] >= self.duration - 0.001:
+            s["trim"] = {"start": 0.0, "end": 0.0}
+        else:
+            s["trim"] = {"start": new["trim"]["start"], "end": new["trim"]["end"]}
         s["audio"] = new["audio"]
         self._persist()
         return True
@@ -416,8 +505,13 @@ class Doc:
         self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
         k = math.sqrt((self.fit_w * self.fit_h) / old_area)
         for seg in self.segments:
-            ncx, ncy, nsc = self._normalize(seg["cx"], seg["cy"], seg["scale"] * k)
-            seg.update({"cx": ncx, "cy": ncy, "scale": nsc})
+            if seg.get("vw") and seg.get("vh"):
+                ncx, ncy, nsc, nvw, nvh = self._normalize_box(
+                    seg["cx"], seg["cy"], seg["vw"], seg["vh"])
+                seg.update({"cx": ncx, "cy": ncy, "scale": nsc, "vw": nvw, "vh": nvh})
+            else:
+                ncx, ncy, nsc = self._normalize(seg["cx"], seg["cy"], seg["scale"] * k)
+                seg.update({"cx": ncx, "cy": ncy, "scale": nsc})
 
     # -- 写：焦点框 --------------------------------------------------------
 
@@ -434,44 +528,116 @@ class Doc:
         cy = round(_clamp(float(cy), half_h, self.h - half_h), 2)
         return cx, cy, scale
 
-    def move_segment(self, idx: int, cx=None, cy=None, scale=None,
-                     t0=None, t1=None) -> bool:
-        """改一段的中心/倍率，也可以只改起止时间（时间轴拖段边缘）。
+    def _normalize_box(self, cx: float, cy: float, vw: float, vh: float
+                       ) -> tuple[float, float, float, float, float]:
+        """自由宽高视口钳制：vw/vh 各自独立限制在 [MIN_VIEW_PX, w/h]，中心不越界。"""
+        nvw = round(_clamp(float(vw), float(autozoom.MIN_VIEW_PX), float(self.w)), 2)
+        nvh = round(_clamp(float(vh), float(autozoom.MIN_VIEW_PX), float(self.h)), 2)
+        eff = math.sqrt((self.fit_w / nvw) * (self.fit_h / nvh))
+        nsc = round(_clamp(eff, MIN_SCALE, self.max_scale), 4)
+        ncx = round(_clamp(float(cx), nvw / 2.0, self.w - nvw / 2.0), 2)
+        ncy = round(_clamp(float(cy), nvh / 2.0, self.h - nvh / 2.0), 2)
+        return ncx, ncy, nsc, nvw, nvh
 
-        时间只允许在本段与邻居之间伸缩，不允许穿越邻居：否则段的顺序会变，
-        前端持有的 index 立刻失效，撤销之后选中的也是另一个段。
+    def move_segment(self, idx: int, cx=None, cy=None, scale=None,
+                     t0=None, t1=None, vw=None, vh=None,
+                     reset_box: bool = False) -> bool:
+        """改一段的中心、倍率、自定义宽高 vw/vh，或只改起止时间。
+
+        - `reset_box=True`：清除该段自定义宽高，恢复跟随全局取景比例；
+        - 传 `vw`/`vh`：自由设置该段独立调焦框尺寸；
+        - 对已有自定义比例的段仅改 `scale`：按该段自身宽高比等比缩放，不强制打回全局比例。
         """
         if not (0 <= idx < len(self.segments)):
             return False
         seg = self.segments[idx]
-        ncx, ncy, nsc = self._normalize(
-            seg["cx"] if cx is None else cx,
-            seg["cy"] if cy is None else cy,
-            seg["scale"] if scale is None else scale,
-        )
+        had_box = bool(seg.get("vw") and seg.get("vh"))
+        new_box: tuple[float, float] | None = None
+
+        if reset_box:
+            ncx, ncy, nsc = self._normalize(
+                seg["cx"] if cx is None else cx,
+                seg["cy"] if cy is None else cy,
+                seg["scale"] if scale is None else scale,
+            )
+            new_box = None
+        elif vw is not None or vh is not None:
+            cur_vw, cur_vh = autozoom.seg_viewport(seg, self.fit_w, self.fit_h, self.w, self.h)
+            ncx, ncy, nsc, nvw, nvh = self._normalize_box(
+                seg["cx"] if cx is None else cx,
+                seg["cy"] if cy is None else cy,
+                cur_vw if vw is None else vw,
+                cur_vh if vh is None else vh,
+            )
+            new_box = (nvw, nvh)
+        elif had_box:
+            cur_vw, cur_vh = autozoom.seg_viewport(seg, self.fit_w, self.fit_h, self.w, self.h)
+            if scale is not None:
+                tgt_sc = _clamp(float(scale), MIN_SCALE, self.max_scale)
+                ratio = cur_vw / max(cur_vh, 1.0)
+                area = (self.fit_w * self.fit_h) / max(tgt_sc * tgt_sc, 1e-6)
+                tgt_vw = math.sqrt(area * ratio)
+                tgt_vh = math.sqrt(area / ratio)
+                ncx, ncy, nsc, nvw, nvh = self._normalize_box(
+                    seg["cx"] if cx is None else cx,
+                    seg["cy"] if cy is None else cy,
+                    tgt_vw, tgt_vh,
+                )
+            else:
+                ncx, ncy, nsc, nvw, nvh = self._normalize_box(
+                    seg["cx"] if cx is None else cx,
+                    seg["cy"] if cy is None else cy,
+                    cur_vw, cur_vh,
+                )
+            new_box = (nvw, nvh)
+        else:
+            ncx, ncy, nsc = self._normalize(
+                seg["cx"] if cx is None else cx,
+                seg["cy"] if cy is None else cy,
+                seg["scale"] if scale is None else scale,
+            )
+            new_box = None
+
         lo = self.segments[idx - 1]["t1"] if idx > 0 else 0.0
         hi = self.segments[idx + 1]["t0"] if idx + 1 < len(self.segments) else self.duration
         nt0 = round(_clamp(float(seg["t0"] if t0 is None else t0),
                            lo, max(lo, hi - MIN_SEG)), 3)
         nt1 = round(_clamp(float(seg["t1"] if t1 is None else t1),
                            nt0 + MIN_SEG, max(nt0 + MIN_SEG, hi)), 3)
-        if (ncx, ncy, nsc, nt0, nt1) == (seg["cx"], seg["cy"], seg["scale"],
-                                         seg["t0"], seg["t1"]):
+
+        old_box = (seg.get("vw"), seg.get("vh")) if had_box else None
+        if ((ncx, ncy, nsc, nt0, nt1, new_box)
+                == (seg["cx"], seg["cy"], seg["scale"], seg["t0"], seg["t1"], old_box)):
             return False
         self._push()
         seg.update({"cx": ncx, "cy": ncy, "scale": nsc, "t0": nt0, "t1": nt1})
+        if new_box is not None:
+            seg["vw"], seg["vh"] = new_box
+        else:
+            seg.pop("vw", None)
+            seg.pop("vh", None)
+        if cx is not None or cy is not None or vw is not None or vh is not None:
+            # 用户手动调过中心点或自由框后锁定该段构图，避免死区自动跟焦覆盖人工定位
+            seg["manual"] = True
         self._persist()
         return True
 
     def add_segment(self, t: float, cx: float, cy: float,
-                    scale: float = DEFAULT_NEW_SCALE, span: float = 1.2) -> int:
+                    scale: float = DEFAULT_NEW_SCALE, span: float = 1.2,
+                    vw=None, vh=None) -> int:
         t = _clamp(float(t), 0.0, self.duration)
         span = _clamp(float(span), MIN_SEG, MAX_SEG)
         t0 = max(0.0, t - span * 0.4)
         t1 = min(self.duration, max(t0 + MIN_SEG, t + span * 0.6))
-        ncx, ncy, nsc = self._normalize(cx, cy, min(scale, self.max_scale))
-        seg = {"t0": round(t0, 3), "t1": round(t1, 3),
-               "cx": ncx, "cy": ncy, "scale": nsc, "hits": 1, "manual": True}
+        if vw is not None and vh is not None:
+            ncx, ncy, nsc, nvw, nvh = self._normalize_box(cx, cy, vw, vh)
+            seg = {"t0": round(t0, 3), "t1": round(t1, 3),
+                   "cx": ncx, "cy": ncy, "scale": nsc, "vw": nvw, "vh": nvh,
+                   "hits": 1, "manual": True}
+        else:
+            ncx, ncy, nsc = self._normalize(cx, cy, min(scale, self.max_scale))
+            seg = {"t0": round(t0, 3), "t1": round(t1, 3),
+                   "cx": ncx, "cy": ncy, "scale": nsc, "hits": 1, "manual": True}
         self._push()
         pos = len(self.segments)
         for i, s in enumerate(self.segments):

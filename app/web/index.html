@@ -5,340 +5,1041 @@
 <title>screen-studio</title>
 <style>
   :root {
-    --bg: #14161c; --panel: #1c1f28; --line: #2a2f3a;
-    --fg: #e6e8ee; --dim: #8b93a5; --accent: #4c8dff; --rec: #e5484d; --ok: #30a46c;
-    --mono: Consolas, "Cascadia Mono", monospace;
+    --bg: #0c0e13;
+    --stage: #090b10;
+    --panel: #13161e;
+    --card: #191d27;
+    --card-hi: #212736;
+    --input: #0f1219;
+    --line: rgba(255, 255, 255, .075);
+    --line-hi: rgba(255, 255, 255, .14);
+    --fg: #eef1f7;
+    --fg-2: #b9c1d4;
+    --dim: #7b849b;
+    --accent: #5b8cff;
+    --accent-2: #7c6cff;
+    --accent-soft: rgba(91, 140, 255, .16);
+    --rec: #ff4d5a;
+    --rec-soft: rgba(255, 77, 90, .18);
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+    --r-sm: 6px;
+    --r-md: 9px;
+    --r-lg: 12px;
   }
+
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0; height: 100vh; overflow: hidden;
     background: var(--bg); color: var(--fg);
-    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font: 13px/1.45 "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
     display: grid;
-    grid-template-rows: 48px 1fr 128px 76px;
-    grid-template-columns: 250px 1fr 280px;
+    grid-template-rows: 52px 1fr 136px auto;
+    grid-template-columns: 248px 1fr 304px;
     grid-template-areas: "top top top" "list main side" "tl tl tl" "log log log";
+    user-select: none;
   }
-  header { grid-area: top; display: flex; align-items: center; gap: 10px;
-           padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
-  header h1 { font-size: 14px; font-weight: 600; margin: 0; letter-spacing: .3px; }
+
+  /* 定制滚动条 */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.12); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.22); }
+
+  /* 顶栏 */
+  header {
+    grid-area: top; display: flex; align-items: center; gap: 10px;
+    padding: 0 16px; background: var(--panel);
+    border-bottom: 1px solid var(--line); z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; margin-right: 4px; }
+  .brand-logo {
+    width: 26px; height: 26px; border-radius: 8px;
+    background: linear-gradient(135deg, #5b8cff, #8b5cf6);
+    display: grid; place-items: center;
+    box-shadow: 0 2px 10px rgba(91, 140, 255, .35), inset 0 1px 0 rgba(255,255,255,.25);
+  }
+  .brand h1 { font-size: 14px; font-weight: 650; margin: 0; letter-spacing: .2px; color: var(--fg); }
+  .sep { width: 1px; height: 18px; background: var(--line-hi); margin: 0 2px; }
   .sp { flex: 1; }
+
+  /* 按钮体系 */
   button {
-    background: #262b36; color: var(--fg); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 13px; cursor: pointer; font-size: 13px;
+    font: inherit; font-size: 12.5px; font-weight: 500;
+    background: var(--card); color: var(--fg);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
+    padding: 6px 12px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    transition: background .15s, border-color .15s, transform .08s, box-shadow .15s, opacity .15s;
   }
-  button:hover:not(:disabled) { background: #2f3542; }
-  button:disabled { opacity: .4; cursor: not-allowed; }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  button.danger { background: var(--rec); border-color: var(--rec); color: #fff; }
-  button.icon { padding: 5px 9px; font-size: 14px; line-height: 1; }
-  aside#list { grid-area: list; border-right: 1px solid var(--line); overflow-y: auto; padding: 8px; }
-  aside#side { grid-area: side; border-left: 1px solid var(--line); overflow-y: auto; padding: 12px; }
-  main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  #stage { flex: 1; position: relative; display: flex; align-items: center;
-           justify-content: center; background: #0f1115; padding: 10px; min-height: 0; }
-  video { max-width: 100%; max-height: 100%; background: #000; border-radius: 6px; display: block; }
-  #overlay { position: absolute; overflow: hidden; pointer-events: none; display: none; border-radius: 6px; }
+  button:hover:not(:disabled) { background: var(--card-hi); border-color: var(--line-hi); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button:disabled { opacity: .36; cursor: not-allowed; }
+  button.primary {
+    background: linear-gradient(135deg, #5b8cff, #4a78f0);
+    border-color: rgba(128, 168, 255, .45); color: #fff;
+    box-shadow: 0 2px 12px rgba(74, 120, 240, .28), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  button.primary:hover:not(:disabled) {
+    background: linear-gradient(135deg, #6b98ff, #5785ff);
+    box-shadow: 0 4px 16px rgba(74, 120, 240, .38), inset 0 1px 0 rgba(255,255,255,.22);
+  }
+  button.danger {
+    background: linear-gradient(135deg, #ff5462, #e53847);
+    border-color: rgba(255, 130, 140, .4); color: #fff;
+    box-shadow: 0 2px 12px rgba(229, 56, 71, .32), inset 0 1px 0 rgba(255,255,255,.18);
+  }
+  button.danger:hover:not(:disabled) {
+    background: linear-gradient(135deg, #ff6673, #ef4352);
+    box-shadow: 0 4px 18px rgba(229, 56, 71, .45);
+  }
+  button.ghost { background: transparent; border-color: transparent; color: var(--fg-2); }
+  button.ghost:hover:not(:disabled) { background: rgba(255,255,255,.06); color: var(--fg); }
+  button.icon { padding: 6px 8px; min-width: 30px; height: 30px; }
+  button.mini { padding: 3px 8px; font-size: 11px; border-radius: 5px; color: var(--fg-2); }
+  button svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+  .rec-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: #fff; display: inline-block;
+  }
+  .recording-pulse { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.85); } }
+
+  /* 状态徽章 */
+  .badge {
+    font-size: 11px; font-weight: 500; padding: 3px 9px; border-radius: 99px;
+    background: rgba(255,255,255,.06); color: var(--fg-2);
+    border: 1px solid var(--line); display: inline-flex; align-items: center; gap: 6px;
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+  .badge.run { background: rgba(52, 211, 153, .12); color: #6ee7b7; border-color: rgba(52, 211, 153, .28); }
+  .badge.run::before { background: var(--ok); animation: pulse 1s infinite; }
+  .badge.err { background: var(--rec-soft); color: #ff99a0; border-color: rgba(255, 77, 90, .35); }
+  .badge.err::before { background: var(--rec); }
+  .badge.warn { background: rgba(251, 191, 36, .14); color: #fcd34d; border-color: rgba(251, 191, 36, .3); }
+  .badge.warn::before { background: var(--warn); }
+
+  /* 左侧项目栏 */
+  aside#list {
+    grid-area: list; background: var(--panel); border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .panel-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 11px 12px 8px; font-size: 11px; font-weight: 600;
+    color: var(--dim); letter-spacing: .5px; text-transform: uppercase;
+  }
+  #items { flex: 1; overflow-y: auto; padding: 0 8px 10px; }
+  .item {
+    padding: 9px 10px; border-radius: var(--r-md); cursor: pointer; margin-bottom: 5px;
+    background: transparent; border: 1px solid transparent;
+    transition: background .15s, border-color .15s;
+  }
+  .item:hover { background: rgba(255,255,255,.04); border-color: var(--line); }
+  .item.active {
+    background: linear-gradient(135deg, rgba(91,140,255,.16), rgba(124,108,255,.08));
+    border-color: rgba(91,140,255,.45);
+    box-shadow: 0 2px 10px rgba(0,0,0,.18);
+  }
+  .item-head { display: flex; align-items: center; gap: 6px; }
+  .item .n {
+    flex: 1; font-weight: 600; font-size: 12.5px; color: var(--fg);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .item-acts { display: flex; gap: 2px; opacity: 0; transition: opacity .15s; flex-shrink: 0; }
+  .item:hover .item-acts, .item.active .item-acts { opacity: 1; }
+  .item-btn {
+    background: transparent; border: none; color: var(--dim);
+    padding: 3px; width: 22px; height: 22px; border-radius: 5px;
+  }
+  .item-btn svg { width: 13px; height: 13px; }
+  .item-btn:hover:not(:disabled) { background: rgba(255,255,255,.1); color: var(--fg); }
+  .item-btn.del:hover:not(:disabled) { background: rgba(255,77,90,.2); color: #ff8d96; }
+  .item .m {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+    color: var(--dim); font-size: 11px; margin-top: 4px;
+  }
+  .pill {
+    font-size: 10px; padding: 1px 6px; border-radius: 99px;
+    background: rgba(255,255,255,.06); color: var(--fg-2);
+  }
+  .pill.ok { background: rgba(52,211,153,.14); color: #6ee7b7; }
+  .pill.warn { background: rgba(251,191,36,.15); color: #fcd34d; }
+
+  /* 中央舞台 */
+  main { grid-area: main; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--stage); }
+  #stage {
+    flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+    padding: 16px; min-height: 0; overflow: hidden;
+    background-color: var(--stage);
+    background-image: radial-gradient(rgba(255,255,255,.055) 1px, transparent 1px);
+    background-size: 20px 20px;
+  }
+  #liveCanvas, #liveClip { display: contents; }
+  #liveCanvas.on {
+    display: block; position: relative; flex-shrink: 0;
+    border-radius: 10px; overflow: hidden;
+    box-shadow: 0 16px 48px rgba(0, 0, 0, .6), 0 0 0 1px rgba(255,255,255,.08);
+  }
+  #liveCanvas.on > #liveClip {
+    display: block; position: absolute; overflow: hidden; background: #000;
+  }
+  #liveCanvas.on video {
+    position: absolute; left: 0; top: 0; max-width: none; max-height: none;
+    border-radius: 0; transform-origin: 0 0; will-change: transform;
+  }
+  #liveCursorLayer { display: none; position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
+  #liveCanvas.on #liveCursorLayer { display: block; }
+  video {
+    max-width: 100%; max-height: 100%; background: #000; border-radius: 8px; display: block;
+    box-shadow: 0 12px 36px rgba(0,0,0,.55);
+  }
+  #overlay { position: absolute; overflow: hidden; pointer-events: none; display: none; border-radius: 8px; }
   #focus {
-    position: absolute; border: 2px solid var(--accent); border-radius: 4px;
-    box-shadow: 0 0 0 100vmax rgba(6, 8, 12, .58);
+    position: absolute; border: 2px solid var(--accent); border-radius: 6px;
+    box-shadow: 0 0 0 100vmax rgba(5, 7, 11, .62), 0 0 0 1px rgba(255,255,255,.25) inset;
     cursor: move; pointer-events: auto; will-change: left, top, width, height;
   }
-  #focus.off { border-style: dashed; border-color: #5a6b8c; cursor: crosshair; }
+  #focus.off { border-style: dashed; border-color: rgba(130, 155, 200, .7); cursor: crosshair; }
   #focus i {
-    position: absolute; width: 10px; height: 10px; margin: -6px 0 0 -6px;
-    background: var(--accent); border: 1px solid #fff; border-radius: 2px;
+    position: absolute; width: 11px; height: 11px; margin: -6px 0 0 -6px;
+    background: #fff; border: 2px solid var(--accent); border-radius: 3px;
+    box-shadow: 0 1px 4px rgba(0,0,0,.4);
   }
   #focus i[data-h=nw] { left: 0; top: 0; cursor: nwse-resize; }
   #focus i[data-h=ne] { left: 100%; top: 0; cursor: nesw-resize; }
   #focus i[data-h=sw] { left: 0; top: 100%; cursor: nesw-resize; }
   #focus i[data-h=se] { left: 100%; top: 100%; cursor: nwse-resize; }
-  #focus.off i { display: none; }
+  #focus i[data-h=n]  { left: 50%; top: 0; width: 22px; height: 7px; margin: -4px 0 0 -11px; border-radius: 99px; cursor: ns-resize; }
+  #focus i[data-h=s]  { left: 50%; top: 100%; width: 22px; height: 7px; margin: -4px 0 0 -11px; border-radius: 99px; cursor: ns-resize; }
+  #focus i[data-h=w]  { left: 0; top: 50%; width: 7px; height: 22px; margin: -11px 0 0 -4px; border-radius: 99px; cursor: ew-resize; }
+  #focus i[data-h=e]  { left: 100%; top: 50%; width: 7px; height: 22px; margin: -11px 0 0 -4px; border-radius: 99px; cursor: ew-resize; }
+  #focusTag {
+    position: absolute; left: 6px; top: 6px; pointer-events: none;
+    padding: 2px 7px; border-radius: 5px; font: 11px var(--mono); color: #fff;
+    background: rgba(12, 16, 26, .82); border: 1px solid rgba(91,140,255,.55);
+    white-space: nowrap;
+  }
+  .ratio-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+  .ratio-chips button { flex: 1; min-width: 44px; padding: 4px 5px; font-size: 11px; }
+  .ratio-chips button.on { background: var(--accent-soft); border-color: var(--accent); color: #cfe0ff; }
+  #focus.off i, #focus.off #focusTag { display: none; }
   #cursorLayer { position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
-  #cursorSvg {
+  #cursorSvg, #liveCursorSvg {
     position: absolute; display: none; pointer-events: none;
-    filter: drop-shadow(1px 2px 2px rgba(0, 0, 0, .45));
+    filter: drop-shadow(1px 2px 3px rgba(0, 0, 0, .5));
     will-change: left, top;
   }
   .click-ring {
-    position: absolute; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .9);
+    position: absolute; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .92);
     transform: translate(-50%, -50%); pointer-events: none; display: none;
   }
-  .empty { color: var(--dim); text-align: center; }
-  .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 14px;
-             border-top: 1px solid var(--line); }
-  .item { padding: 8px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px;
-          border: 1px solid transparent; }
-  .item:hover { background: #232833; }
-  .item.active { background: #262f43; border-color: var(--accent); }
-  .item .n { font-weight: 600; font-size: 12px; word-break: break-all; }
-  .item .m { color: var(--dim); font-size: 11px; }
-  .row { margin-bottom: 11px; }
-  .row label { display: block; color: var(--dim); font-size: 11px; margin-bottom: 3px; }
-  .row input, .row select {
-    width: 100%; background: #15181f; color: var(--fg);
-    border: 1px solid var(--line); border-radius: 5px; padding: 5px 8px; font-size: 12px;
+
+  /* 空状态 */
+  .empty {
+    text-align: center; padding: 28px 34px; border-radius: 16px;
+    background: rgba(25, 29, 39, .78); border: 1px solid var(--line);
+    backdrop-filter: blur(8px); max-width: 340px;
   }
-  .row input[type=color] { padding: 2px; height: 30px; }
-  .row input[type=checkbox] { width: auto; height: auto; margin: 0 5px 0 0; vertical-align: -1px; }
-  .row .chk { display: flex; align-items: center; color: var(--fg); font-size: 12px;
-              margin: 0; padding-top: 4px; }
+  .empty-ico {
+    width: 48px; height: 48px; margin: 0 auto 12px; border-radius: 14px;
+    background: linear-gradient(135deg, rgba(91,140,255,.22), rgba(139,92,246,.16));
+    border: 1px solid rgba(91,140,255,.32); color: #8cb2ff;
+    display: grid; place-items: center;
+  }
+  .empty h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: var(--fg); }
+  .empty p { margin: 0 0 16px; font-size: 12px; color: var(--dim); line-height: 1.6; }
+
+  /* 舞台工具条 */
+  .toolbar {
+    display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+    background: var(--panel); border-top: 1px solid var(--line);
+  }
+  #btnPlay {
+    width: 32px; height: 32px; border-radius: 50%; padding: 0;
+    background: var(--fg); color: #0c0e13; border-color: transparent; font-size: 12px;
+  }
+  #btnPlay:hover:not(:disabled) { background: #fff; box-shadow: 0 0 14px rgba(255,255,255,.22); }
+  .seg-mode {
+    display: inline-flex; background: var(--input); border: 1px solid var(--line);
+    border-radius: 8px; padding: 3px; gap: 2px;
+  }
+  .seg-mode button {
+    border: none; background: transparent; padding: 4px 11px; font-size: 12px;
+    color: var(--dim); border-radius: 5px;
+  }
+  .seg-mode button.on {
+    background: var(--accent); color: #fff;
+    box-shadow: 0 1px 6px rgba(91,140,255,.35);
+  }
+  .seg-mode button:hover:not(:disabled):not(.on) { background: rgba(255,255,255,.06); color: var(--fg); }
+
+  /* 倒计时蒙层 */
+  #countdownBox {
+    position: fixed; inset: 0; z-index: 99; display: none;
+    align-items: center; justify-content: center; flex-direction: column; gap: 16px;
+    background: rgba(8, 10, 16, .78); backdrop-filter: blur(8px);
+  }
+  #countdownBox.on { display: flex; }
+  #countdownNum {
+    width: 124px; height: 124px; border-radius: 50%;
+    display: grid; place-items: center; font-size: 64px; font-weight: 700; color: #fff;
+    background: radial-gradient(circle, rgba(91,140,255,.28), rgba(91,140,255,.05));
+    border: 2px solid rgba(91,140,255,.6);
+    box-shadow: 0 0 48px rgba(91,140,255,.4);
+  }
+
+  /* 右侧标签化属性面板 */
+  aside#side {
+    grid-area: side; background: var(--panel); border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .tabs {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;
+    padding: 8px 10px; border-bottom: 1px solid var(--line); background: rgba(0,0,0,.12);
+  }
+  .tab {
+    border: none; background: transparent; color: var(--dim);
+    padding: 6px 4px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  }
+  .tab:hover { color: var(--fg); background: rgba(255,255,255,.05); }
+  .tab.on { background: var(--card-hi); color: var(--fg); box-shadow: inset 0 1px 0 rgba(255,255,255,.08); }
+  .side-body { flex: 1; overflow-y: auto; padding: 12px; }
+  .pane { display: none; }
+  .pane.on { display: block; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--r-md);
+    padding: 11px 12px; margin-bottom: 10px;
+  }
+  .card-title {
+    font-size: 11px; font-weight: 600; color: var(--dim);
+    letter-spacing: .5px; text-transform: uppercase; margin: 0 0 9px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .row { margin-bottom: 10px; }
+  .row:last-child { margin-bottom: 0; }
+  .row > label {
+    display: flex; align-items: center; justify-content: space-between;
+    color: var(--fg-2); font-size: 11.5px; margin-bottom: 5px;
+  }
+  .row input[type=number], .row input[type=text], .row input:not([type]), .row select {
+    width: 100%; background: var(--input); color: var(--fg);
+    border: 1px solid var(--line); border-radius: var(--r-sm);
+    padding: 6px 9px; font-size: 12px; outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .row input:focus, .row select:focus {
+    border-color: var(--accent); box-shadow: 0 0 0 2px rgba(91,140,255,.18);
+  }
+  .row input[type=color] {
+    width: 100%; height: 30px; padding: 2px; background: var(--input);
+    border: 1px solid var(--line); border-radius: var(--r-sm); cursor: pointer;
+  }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  h4 { margin: 14px 0 8px; font-size: 11px; font-weight: 600; color: var(--dim);
-       text-transform: uppercase; letter-spacing: .6px; }
-  h4:first-child { margin-top: 0; }
-  footer#log { grid-area: log; border-top: 1px solid var(--line); background: var(--panel);
-               padding: 6px 14px; overflow-y: auto; font-family: var(--mono); font-size: 11px;
-               color: #a8b0c0; white-space: pre-wrap; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #262b36; color: var(--dim); }
-  .badge.run { background: #2f3b2f; color: #6ee7a8; }
-  .badge.err { background: #3d2224; color: #ff8d90; }
-  .badge.warn { background: #3d3222; color: #ffcc80; }
-  .bar { height: 4px; background: #262b36; border-radius: 2px; overflow: hidden; margin-top: 6px; }
-  .bar > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+
+  /* 精选背景色板 */
+  .swatches { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+  .swatch {
+    height: 28px; border-radius: 7px; border: 1.5px solid rgba(255,255,255,.14);
+    cursor: pointer; padding: 0; position: relative;
+    transition: transform .12s, border-color .15s, box-shadow .15s;
+  }
+  .swatch:hover { transform: scale(1.06); border-color: rgba(255,255,255,.5); }
+  .swatch.on { border-color: #fff; box-shadow: 0 0 0 2px var(--accent); }
+
+  /* 定制滑块 */
+  input[type=range] {
+    -webkit-appearance: none; appearance: none; width: 100%; height: 5px;
+    background: rgba(255,255,255,.12); border-radius: 99px; outline: none; cursor: pointer;
+    margin: 6px 0 2px;
+  }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%;
+    background: #fff; border: 2px solid var(--accent);
+    box-shadow: 0 1px 5px rgba(0,0,0,.45); transition: transform .1s;
+  }
+  input[type=range]::-webkit-slider-thumb:hover { transform: scale(1.15); }
+
+  /* 定制开关 */
+  .switch-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 0; font-size: 12px; color: var(--fg); cursor: pointer;
+  }
+  .switch-row input[type=checkbox] {
+    -webkit-appearance: none; appearance: none; width: 32px; height: 18px;
+    border-radius: 99px; background: rgba(255,255,255,.14); position: relative;
+    cursor: pointer; transition: background .18s; flex-shrink: 0; margin: 0;
+  }
+  .switch-row input[type=checkbox]::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: 50%; background: #fff; transition: transform .18s;
+    box-shadow: 0 1px 3px rgba(0,0,0,.35);
+  }
+  .switch-row input[type=checkbox]:checked { background: var(--accent); }
+  .switch-row input[type=checkbox]:checked::after { transform: translateX(14px); }
+
+  .info-box {
+    background: rgba(0,0,0,.22); border: 1px solid var(--line); border-radius: var(--r-sm);
+    padding: 8px 10px; font-size: 11px; color: var(--fg-2); line-height: 1.55;
+  }
+  .info-box b { color: var(--fg); font-weight: 600; }
   .hint { color: var(--dim); font-size: 11px; }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-  #tl { grid-area: tl; border-top: 1px solid var(--line); background: var(--panel);
-        padding: 6px 14px 10px; display: flex; flex-direction: column; min-height: 0; }
-  .tl-head { display: flex; align-items: center; gap: 10px; font-size: 11px;
-             color: var(--dim); margin-bottom: 2px; }
-  #ruler { position: relative; height: 17px; font-size: 10px; color: var(--dim); }
-  #ruler .tick { position: absolute; top: 0; border-left: 1px solid var(--line);
-                 padding-left: 3px; height: 100%; white-space: nowrap; }
-  #track { position: relative; height: 56px; background: #15181f; border: 1px solid var(--line);
-           border-radius: 5px; cursor: crosshair; touch-action: none; overflow: hidden; }
-  #segs { position: absolute; inset: 2px 0 auto 0; height: 26px; }
-  .seg { position: absolute; top: 0; height: 22px; background: #2c3f63; border: 1px solid #4c8dff;
-         border-radius: 4px; font-size: 10px; line-height: 20px; color: #cfe0ff;
-         text-align: center; overflow: hidden; cursor: pointer; touch-action: none; }
-  .seg::before, .seg::after {
-    content: ""; position: absolute; top: 0; bottom: 0; width: 5px;
-    background: #cfe0ff; opacity: 0; cursor: ew-resize;
+  kbd {
+    font: 10.5px var(--mono); padding: 1px 5px; border-radius: 4px;
+    background: rgba(255,255,255,.08); border: 1px solid var(--line-hi); color: var(--fg);
   }
-  .seg::before { left: 0; } .seg::after { right: 0; }
-  .seg:hover::before, .seg:hover::after { opacity: .55; }
-  .seg.sel::before, .seg.sel::after { opacity: .8; }
-  .seg.sel { background: #3d5c94; border-color: #8ab4ff; }
-  .seg:hover { background: #35507f; }
-  #playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--rec);
-              pointer-events: none; }
-  #playhead > b { position: absolute; top: -1px; left: -5px; width: 11px; height: 8px;
-                  background: var(--rec); border-radius: 1px; }
+
+  /* 时间轴 */
+  #tl {
+    grid-area: tl; background: var(--panel); border-top: 1px solid var(--line);
+    padding: 8px 14px 10px; display: flex; flex-direction: column; min-height: 0;
+  }
+  .tl-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--dim); margin-bottom: 4px; }
+  .tl-title { font-weight: 600; color: var(--fg-2); }
+  #ruler { position: relative; height: 18px; font-size: 10px; color: var(--dim); font-family: var(--mono); }
+  #ruler .tick { position: absolute; top: 0; border-left: 1px solid rgba(255,255,255,.09); padding-left: 4px; height: 100%; white-space: nowrap; }
+  #track {
+    position: relative; height: 64px; background: var(--input);
+    border: 1px solid var(--line); border-radius: 8px;
+    cursor: crosshair; touch-action: none; overflow: hidden;
+    box-shadow: inset 0 2px 8px rgba(0,0,0,.35);
+  }
+  #segs { position: absolute; inset: 10px 0 auto 0; height: 34px; }
+  .seg {
+    position: absolute; top: 0; height: 30px;
+    background: linear-gradient(180deg, rgba(91,140,255,.42), rgba(74,120,240,.28));
+    border: 1px solid rgba(120,165,255,.7);
+    border-radius: 6px; font-size: 11px; font-weight: 600; line-height: 28px; color: #e8f0ff;
+    text-align: center; overflow: hidden; cursor: pointer; touch-action: none;
+    transition: filter .12s, border-color .12s;
+  }
+  .seg.dwell {
+    background: linear-gradient(180deg, rgba(139,92,246,.36), rgba(109,72,216,.24));
+    border-color: rgba(167,139,250,.65);
+  }
+  .seg.manual {
+    background: linear-gradient(180deg, rgba(52,211,153,.35), rgba(16,185,129,.22));
+    border-color: rgba(110,231,183,.7);
+  }
+  .seg::before, .seg::after {
+    content: ""; position: absolute; top: 3px; bottom: 3px; width: 4px; border-radius: 2px;
+    background: rgba(255,255,255,.85); opacity: 0; cursor: ew-resize; transition: opacity .12s;
+  }
+  .seg::before { left: 2px; } .seg::after { right: 2px; }
+  .seg:hover::before, .seg:hover::after, .seg.sel::before, .seg.sel::after { opacity: .85; }
+  .seg.sel { border-color: #fff; box-shadow: 0 0 0 1px rgba(255,255,255,.45), 0 3px 12px rgba(91,140,255,.35); }
+  .seg:hover { filter: brightness(1.15); }
+  #playhead {
+    position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--rec);
+    pointer-events: none; z-index: 5; box-shadow: 0 0 8px rgba(255,77,90,.65);
+  }
+  #playhead > b {
+    position: absolute; top: -1px; left: -5.5px; width: 12px; height: 10px;
+    background: var(--rec); clip-path: polygon(0 0, 100% 0, 50% 100%);
+  }
+  .trim-mask {
+    position: absolute; top: 0; bottom: 0; pointer-events: none; z-index: 3;
+    background: repeating-linear-gradient(-45deg, rgba(7,9,14,.76) 0 5px, rgba(24,28,38,.76) 5px 10px);
+  }
+  .trim-handle {
+    position: absolute; top: 0; bottom: 0; width: 9px; z-index: 4;
+    background: linear-gradient(180deg, #ffd166, #f59e0b);
+    cursor: ew-resize; touch-action: none; opacity: .9;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .trim-handle::after {
+    content: ""; width: 2px; height: 18px; border-radius: 1px; background: rgba(0,0,0,.45);
+  }
+  .trim-handle:hover { opacity: 1; filter: brightness(1.08); }
+  #trimIn { border-radius: 4px 0 0 4px; transform: translateX(-100%); }
+  #trimOut { border-radius: 0 4px 4px 0; }
+
+  /* 底部状态条 + 折叠日志抽屉 */
+  footer#logWrap {
+    grid-area: log; background: #0e1017; border-top: 1px solid var(--line);
+    display: flex; flex-direction: column; position: relative;
+  }
+  .prog-line { height: 2px; background: rgba(255,255,255,.04); overflow: hidden; }
+  .prog-line > i {
+    display: block; height: 100%; width: 0;
+    background: linear-gradient(90deg, var(--accent), var(--accent-2));
+    transition: width .2s;
+  }
+  .log-bar {
+    height: 28px; display: flex; align-items: center; gap: 10px; padding: 0 14px;
+    font-size: 11.5px; color: var(--dim);
+  }
+  #logSummary {
+    flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-family: var(--mono); font-size: 11px; color: var(--fg-2);
+  }
+  #logSummary.err { color: #ff99a0; }
+  #log {
+    display: none; height: 124px; overflow-y: auto; padding: 8px 14px 10px;
+    border-top: 1px solid var(--line); background: #0a0c11;
+    font-family: var(--mono); font-size: 11px; color: #9ea7bc;
+    white-space: pre-wrap; user-select: text;
+  }
+  footer#logWrap.open #log { display: block; }
 </style>
 </head>
 <body>
 <header>
-  <h1>screen-studio</h1>
+  <div class="brand">
+    <div class="brand-logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" width="15" height="15">
+        <rect x="3" y="5" width="18" height="14" rx="3"/>
+        <circle cx="12" cy="12" r="3" fill="#fff" stroke="none"/>
+      </svg>
+    </div>
+    <h1>Screen Studio</h1>
+  </div>
   <span id="badge" class="badge">就绪</span>
-  <button id="btnUndo" class="icon" title="撤销 (Ctrl+Z)" disabled>↶</button>
-  <button id="btnRedo" class="icon" title="重做 (Ctrl+Shift+Z)" disabled>↷</button>
+  <span class="sep"></span>
+  <button id="btnUndo" class="icon ghost" title="撤销 (Ctrl+Z)" disabled>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+  </button>
+  <button id="btnRedo" class="icon ghost" title="重做 (Ctrl+Shift+Z)" disabled>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg>
+  </button>
   <span class="sp"></span>
-  <span id="taskInfo" class="hint"></span>
-  <button id="btnRec" class="danger">● 开始录制</button>
+  <span id="taskInfo" class="hint mono"></span>
+  <button id="btnRec" class="danger"><span class="rec-dot"></span>开始录制</button>
 </header>
 
 <aside id="list">
-  <div class="hint" style="padding:2px 6px 8px">录制项目</div>
+  <div class="panel-head">
+    <span>录制项目</span>
+    <span id="projCount" class="mono">0</span>
+  </div>
   <div id="items"></div>
 </aside>
 
 <main>
   <div id="stage">
-    <video id="player" playsinline style="display:none"></video>
+    <div id="liveCanvas"><div id="liveClip">
+      <video id="player" playsinline style="display:none"></video>
+      <div id="liveCursorLayer"><div id="liveClickRings"></div><svg id="liveCursorSvg" viewBox="0 0 72 100" aria-hidden="true">
+        <polygon points="4.3,0 4.3,96 20.9,71 31.7,100 42.5,90 32.4,62 51.8,62"
+                 fill="#141416" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round"/>
+      </svg></div>
+    </div></div>
     <div id="overlay"><div id="focus" class="off">
       <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
+      <i data-h="n"></i><i data-h="s"></i><i data-h="w"></i><i data-h="e"></i>
+      <span id="focusTag"></span>
     </div><div id="cursorLayer"><div id="clickRings"></div><svg id="cursorSvg" viewBox="0 0 72 100" aria-hidden="true">
       <polygon points="4.3,0 4.3,96 20.9,71 31.7,100 42.5,90 32.4,62 51.8,62"
                fill="#141416" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round"/>
     </svg></div></div>
     <div id="empty" class="empty">
-      还没有选中录制<br><span style="font-size:11px">点右上角「开始录制」，或从左侧选一个项目</span>
+      <div class="empty-ico">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="24" height="24">
+          <rect x="2" y="4" width="20" height="14" rx="3"/><path d="M8 21h8M12 18v3"/>
+        </svg>
+      </div>
+      <h3>开始你的第一条录屏</h3>
+      <p>录制完成后自动生成平滑缩放与矢量光标，<br>右侧可随时切换画布比例、背景渐变并导出 MP4。</p>
+      <button id="btnEmptyRec" class="danger"><span class="rec-dot"></span>立即开始录制</button>
     </div>
   </div>
+
   <div class="toolbar">
-    <button id="btnPlay" class="icon" title="播放 / 暂停 (空格)">▶</button>
-    <button id="btnPrev" class="icon" title="上一帧 (←)">⏴</button>
-    <button id="btnNext" class="icon" title="下一帧 (→)">⏵</button>
-    <span id="timeRead" class="mono hint">0.000s</span>
+    <button id="btnPrev" class="icon ghost" title="上一帧 (←)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 20L9 12l10-8v16zM5 19V5"/></svg>
+    </button>
+    <button id="btnPlay" title="播放 / 暂停 (空格)">▶</button>
+    <button id="btnNext" class="icon ghost" title="下一帧 (→)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 4l10 8-10 8V4zM19 5v14"/></svg>
+    </button>
+    <span id="timeRead" class="mono hint" style="margin-left:4px">0.000s</span>
     <span class="sp"></span>
-    <button id="btnMode" disabled title="切换原始画面 / 成片">预览：原始</button>
-    <button id="btnZoom" disabled title="按光标事件重算自动缩放">自动缩放</button>
-    <button id="btnRender" class="primary" disabled>出片</button>
+    <div class="seg-mode" id="modeBar">
+      <button id="btnModeLive" data-m="live" disabled title="60fps 实时预览缩放、圆角、渐变背景与平滑光标">实时效果</button>
+      <button id="btnModeEdit" data-m="edit" disabled title="在原始画面上手动拖拽焦点框">调焦框</button>
+      <button id="btnModeRender" data-m="render" disabled title="播放已导出的 render.mp4 成片">已出片</button>
+    </div>
+    <button id="btnOpenDir" class="ghost" disabled title="在资源管理器中打开所在目录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      目录
+    </button>
+    <button id="btnZoom" disabled title="按光标事件重算自动缩放">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35M11 8v6M8 11h6"/></svg>
+      自动缩放
+    </button>
+    <button id="btnRender" class="primary" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      导出成片
+    </button>
     <span id="renderInfo" class="hint"></span>
   </div>
 </main>
 
+<div id="countdownBox">
+  <div id="countdownNum">3</div>
+  <div class="hint" id="countdownHint" style="font-size:13px;color:var(--fg-2)">即将自动最小化并开始录制…</div>
+  <button id="btnCancelCd">取消录制</button>
+</div>
+
 <aside id="side">
-  <h4>输出</h4>
-  <div class="row">
-    <label>内边距 padding <span id="padVal" class="mono"></span></label>
-    <input id="padding" type="number" value="96" min="0" max="400" step="4">
-  </div>
-  <div class="row">
-    <label>圆角 radius</label>
-    <input id="radius" type="number" value="24" min="0" max="120">
-  </div>
-  <div class="row two">
-    <div><label>背景 起</label><input id="bgFrom" type="color" value="#1a1a2e"></div>
-    <div><label>背景 止</label><input id="bgTo" type="color" value="#0f3460"></div>
-  </div>
-  <div class="row">
-    <label>取景比例 <span class="hint">（裁切窗口，与画布无关）</span></label>
-    <select id="aspect">
-      <option value="">跟随录制分辨率</option>
-      <option value="16:9">16:9 横屏</option>
-      <option value="3:2">3:2</option>
-      <option value="4:3">4:3</option>
-      <option value="1:1">1:1 方形</option>
-      <option value="4:5">4:5 竖屏</option>
-      <option value="3:4">3:4 竖屏</option>
-      <option value="9:16">9:16 竖屏</option>
-      <option value="21:9">21:9 宽银幕</option>
-      <option value="custom">自定义…</option>
-    </select>
-  </div>
-  <div class="row" id="aspectCustomRow" style="display:none">
-    <label>自定义比例（如 2.35:1）</label>
-    <input id="aspectCustom" placeholder="2.35:1">
-  </div>
-  <div class="row">
-    <label>输出画布 <span class="hint">（分辨率，独立于取景比例）</span></label>
-    <select id="canvas">
-      <option value="">跟随取景比例</option>
-      <option value="3840x2160">3840×2160（4K 横）</option>
-      <option value="2560x1440">2560×1440</option>
-      <option value="1920x1080">1920×1080</option>
-      <option value="1280x720">1280×720（更快）</option>
-      <option value="2160x3840">2160×3840（4K 竖）</option>
-      <option value="1080x1920">1080×1920（竖屏）</option>
-      <option value="1080x1350">1080×1350（4:5）</option>
-      <option value="1080x1080">1080×1080（方形）</option>
-    </select>
-  </div>
-  <div id="frameInfo" class="hint" style="margin-bottom:8px"></div>
-  <div class="row two">
-    <label class="chk"><input id="mblur" type="checkbox">动态模糊</label>
-    <div><label>强度 <span id="mbVal" class="mono"></span></label>
-      <input id="mbStrength" type="range" min="0" max="1" step="0.05" value="0.5"></div>
-  </div>
-  <div class="hint" style="margin-bottom:8px">模糊按视口移动速度自适应，静止画面不糊</div>
-
-  <h4>音频</h4>
-  <div class="row two">
-    <div><label>系统音量 0–2</label><input id="sysVol" type="number" min="0" max="2" step="0.05" value="0.8"></div>
-    <div><label>麦克风音量 0–2</label><input id="micVol" type="number" min="0" max="2" step="0.05" value="1"></div>
-  </div>
-  <div class="row two">
-    <label class="chk"><input id="sysMute" type="checkbox">系统静音</label>
-    <label class="chk"><input id="micMute" type="checkbox">麦克风静音</label>
-  </div>
-  <div class="row two">
-    <label class="chk"><input id="micDenoise" type="checkbox" checked>麦克风降噪</label>
-    <div><label>对齐偏移 ms</label><input id="micOffset" type="number" min="-2000" max="2000" step="10" value="0"></div>
-  </div>
-  <div id="audioInfo" class="hint" style="margin-bottom:8px">无音频轨</div>
-  <div class="hint">参数改完立即写回 project.json，刷新不丢</div>
-
-  <h4>缩放段</h4>
-  <div id="segInfo" class="hint" style="margin-bottom:8px">未选中</div>
-  <div class="two" style="margin-bottom:8px">
-    <button id="btnAddSeg">＋ 新建</button>
-    <button id="btnDelSeg">删除</button>
-  </div>
-  <div class="row">
-    <label>当前段缩放倍率 <span id="segRange" class="mono"></span></label>
-    <input id="segScale" type="number" step="0.05" min="1" max="3" value="1.8" disabled>
+  <div class="tabs" id="sideTabs">
+    <button class="tab on" data-tab="visual">画面</button>
+    <button class="tab" data-tab="camera">镜头</button>
+    <button class="tab" data-tab="audio">音频</button>
+    <button class="tab" data-tab="record">录制</button>
   </div>
 
-  <h4>录制</h4>
-  <div class="row two">
-    <div><label>系统声音设备</label><select id="audioSys"><option value="">无</option></select></div>
-    <div><label>麦克风设备</label><select id="audioMic"><option value="">无</option></select></div>
+  <div class="side-body">
+    <!-- TAB 1: 画面与背景 -->
+    <div class="pane on" data-pane="visual">
+      <div class="card">
+        <div class="card-title"><span>背景渐变</span><span class="hint">实时生效</span></div>
+        <div class="swatches" id="bgSwatches"></div>
+        <div class="row two">
+          <div><label>顶部颜色</label><input id="bgFrom" type="color" value="#1a1a2e"></div>
+          <div><label>底部颜色</label><input id="bgTo" type="color" value="#0f3460"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>外框与质感</span></div>
+        <div class="row">
+          <label><span>内边距</span><span id="padVal" class="mono">96px</span></label>
+          <input id="padding" type="range" value="96" min="0" max="320" step="4">
+        </div>
+        <div class="row">
+          <label><span>窗口圆角</span><span id="radVal" class="mono">24px</span></label>
+          <input id="radius" type="range" value="24" min="0" max="96" step="2">
+        </div>
+        <div class="row">
+          <label class="switch-row"><span>动态模糊（按视口移速自适应）</span><input id="mblur" type="checkbox"></label>
+        </div>
+        <div class="row">
+          <label><span>模糊强度</span><span id="mbVal" class="mono">50%</span></label>
+          <input id="mbStrength" type="range" min="0" max="1" step="0.05" value="0.5">
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>取景比例与画布</span></div>
+        <div class="row">
+          <label>取景比例（裁切视口）</label>
+          <select id="aspect">
+            <option value="">跟随录制分辨率</option>
+            <option value="16:9">16:9 横屏</option>
+            <option value="3:2">3:2</option>
+            <option value="4:3">4:3</option>
+            <option value="1:1">1:1 方形</option>
+            <option value="4:5">4:5 竖屏</option>
+            <option value="3:4">3:4 竖屏</option>
+            <option value="9:16">9:16 竖屏</option>
+            <option value="21:9">21:9 宽银幕</option>
+            <option value="custom">自定义…</option>
+          </select>
+        </div>
+        <div class="row" id="aspectCustomRow" style="display:none">
+          <label>自定义比例（如 2.35:1）</label>
+          <input id="aspectCustom" placeholder="2.35:1">
+        </div>
+        <div class="row">
+          <label>输出分辨率（独立于取景比例）</label>
+          <select id="canvas">
+            <option value="">跟随取景比例</option>
+            <option value="3840x2160">3840×2160（4K 横）</option>
+            <option value="2560x1440">2560×1440（2K）</option>
+            <option value="1920x1080">1920×1080（1080p）</option>
+            <option value="1280x720">1280×720（720p 极速）</option>
+            <option value="2160x3840">2160×3840（4K 竖）</option>
+            <option value="1080x1920">1080×1920（竖屏）</option>
+            <option value="1080x1350">1080×1350（4:5）</option>
+            <option value="1080x1080">1080×1080（方形）</option>
+          </select>
+        </div>
+        <div id="frameInfo" class="info-box">选中项目后显示画布几何参数</div>
+      </div>
+    </div>
+
+    <!-- TAB 2: 镜头与光标 -->
+    <div class="pane" data-pane="camera">
+      <div class="card">
+        <div class="card-title"><span>智能跟焦引擎</span></div>
+        <div class="row">
+          <label>自动跟焦风格（切换即重算）</label>
+          <select id="zoomMode">
+            <option value="smart">智能点击跟随（推荐）</option>
+            <option value="clicks">仅点击缩放</option>
+            <option value="follow">柔和全程跟焦</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>当前缩放段（独立框大小）</span><span id="segRange" class="mono"></span></div>
+        <div id="segInfo" class="info-box" style="margin-bottom:10px">当前时间不在任何缩放段内</div>
+        <div class="row">
+          <label><span>缩放倍率（最高 8×）</span><span id="segScaleVal" class="mono">—</span></label>
+          <input id="segScaleSlider" type="range" step="0.05" min="1" max="8" value="1.8" disabled>
+          <input id="segScale" type="number" step="0.05" min="1" max="8" value="1.8" disabled style="margin-top:4px">
+        </div>
+        <div class="row two">
+          <div><label>调焦框宽 (px)</label><input id="segW" type="number" step="10" min="120" max="3840" disabled></div>
+          <div><label>调焦框高 (px)</label><input id="segH" type="number" step="10" min="120" max="2160" disabled></div>
+        </div>
+        <div class="row">
+          <label><span>本段快捷比例</span><span class="hint">互不影响</span></label>
+          <div class="ratio-chips" id="segRatios">
+            <button data-r="global" disabled title="恢复跟随全局取景比例">全局</button>
+            <button data-r="16:9" disabled>16:9</button>
+            <button data-r="4:3" disabled>4:3</button>
+            <button data-r="1:1" disabled>1:1</button>
+            <button data-r="9:16" disabled>9:16</button>
+          </div>
+          <label class="switch-row"><span>拖四角时锁定本段比例（按住 Shift 临时切换）</span><input id="segLockAspect" type="checkbox"></label>
+        </div>
+        <div class="two">
+          <button id="btnAddSeg">＋ 在此新建段</button>
+          <button id="btnDelSeg">删除当前段</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>鼠标光标</span></div>
+        <div class="row">
+          <label class="switch-row"><span>显示高清矢量光标</span><input id="curVis" type="checkbox" checked></label>
+          <label class="switch-row"><span>零相位轨迹防抖平滑</span><input id="curSmooth" type="checkbox" checked></label>
+          <label class="switch-row"><span>鼠标点击扩散波纹</span><input id="curPulse" type="checkbox" checked></label>
+        </div>
+        <div class="row">
+          <label><span>光标大小</span><span id="curSizeVal" class="mono">100%</span></label>
+          <input id="curSize" type="range" min="0.5" max="2" step="0.05" value="1">
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: 音频混音 -->
+    <div class="pane" data-pane="audio">
+      <div class="card">
+        <div class="card-title"><span>音轨信息</span></div>
+        <div id="audioInfo" class="info-box">无音频轨（录制时可在「录制」页选设备）</div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>系统声音</span></div>
+        <div class="row">
+          <label><span>音量</span><span id="sysVolVal" class="mono">80%</span></label>
+          <input id="sysVol" type="range" min="0" max="2" step="0.05" value="0.8">
+        </div>
+        <label class="switch-row"><span>系统静音</span><input id="sysMute" type="checkbox"></label>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>麦克风</span></div>
+        <div class="row">
+          <label><span>音量</span><span id="micVolVal" class="mono">100%</span></label>
+          <input id="micVol" type="range" min="0" max="2" step="0.05" value="1">
+        </div>
+        <label class="switch-row"><span>麦克风静音</span><input id="micMute" type="checkbox"></label>
+        <label class="switch-row"><span>智能降噪 + 低切滤波</span><input id="micDenoise" type="checkbox" checked></label>
+        <div class="row" style="margin-top:8px">
+          <label><span>对齐偏移（ms，正值延后）</span></label>
+          <input id="micOffset" type="number" min="-2000" max="2000" step="10" value="0">
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: 录制偏好 -->
+    <div class="pane" data-pane="record">
+      <div class="card">
+        <div class="card-title"><span>录制体验</span></div>
+        <label class="switch-row"><span>开录 3 秒倒计时</span><input id="recCountdown" type="checkbox" checked></label>
+        <label class="switch-row"><span>开录自动最小化窗口</span><input id="recAutoMin" type="checkbox" checked></label>
+        <div id="hotkeyInfo" class="info-box" style="margin-top:8px">编码器自动探测（NVIDIA→nvenc，AMD→amf）</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>音频采集设备</span></div>
+        <div class="row">
+          <label>系统声音设备</label>
+          <select id="audioSys"><option value="">无</option></select>
+        </div>
+        <div class="row">
+          <label>麦克风设备</label>
+          <select id="audioMic"><option value="">无</option></select>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>采集规格</span></div>
+        <div class="row two">
+          <div><label>显示器编号</label><input id="display" type="number" value="0" min="0"></div>
+          <div><label>目标帧率</label><input id="fps" type="number" value="60" min="15" max="144"></div>
+        </div>
+        <div class="row">
+          <label>自动停止时长（秒，留空为手动停止）</label>
+          <input id="duration" type="number" placeholder="留空 = 手动或快捷键停止" min="1">
+        </div>
+      </div>
+    </div>
   </div>
-  <div class="row">
-    <label>时长（秒，留空 = 手动停止）</label>
-    <input id="duration" type="number" placeholder="留空则手动停止" min="1">
-  </div>
-  <div class="row two">
-    <div><label>显示器</label><input id="display" type="number" value="0" min="0"></div>
-    <div><label>帧率</label><input id="fps" type="number" value="60" min="15" max="144"></div>
-  </div>
-  <div class="hint">编码器自动探测（NVIDIA→nvenc，AMD→amf）</div>
-  <div class="bar"><i id="bar"></i></div>
 </aside>
 
 <section id="tl">
   <div class="tl-head">
-    <span>时间轴</span>
+    <span class="tl-title">时间轴</span>
     <span id="tlInfo" class="mono">—</span>
+    <button id="btnTrimIn" class="mini" disabled title="将当前播放头设为裁剪起点 (I)">[ 设起点</button>
+    <button id="btnTrimOut" class="mini" disabled title="将当前播放头设为裁剪终点 (O)">设终点 ]</button>
+    <button id="btnTrimReset" class="mini" disabled title="恢复完整时长">重置裁剪</button>
     <span class="sp"></span>
-    <span id="tlHint">拖动焦点框移动 · 拖角改倍率 · 拖段两端改时长 · 双击新建段 · ← → 逐帧 · Ctrl+Z 撤销</span>
+    <span id="tlHint" class="hint">
+      <kbd>Space</kbd> 播放 · <kbd>I</kbd>/<kbd>O</kbd> 裁剪 · <kbd>←</kbd><kbd>→</kbd> 逐帧 · <kbd>Ctrl+Z</kbd> 撤销
+    </span>
   </div>
   <div id="ruler"></div>
   <div id="track">
     <div id="segs"></div>
+    <div id="trimMaskL" class="trim-mask" style="left:0;width:0"></div>
+    <div id="trimMaskR" class="trim-mask" style="right:0;width:0"></div>
+    <div id="trimIn" class="trim-handle" title="拖动裁剪片头起点" style="left:0;display:none"></div>
+    <div id="trimOut" class="trim-handle" title="拖动裁剪片尾终点" style="left:100%;display:none"></div>
     <div id="playhead"><b></b></div>
   </div>
 </section>
 
-<footer id="log">等待操作……</footer>
+<footer id="logWrap">
+  <div class="prog-line"><i id="bar"></i></div>
+  <div class="log-bar">
+    <span id="logSummary">就绪 · 所有参数改动自动保存至 project.json</span>
+    <button id="btnToggleLog" class="mini ghost" title="展开 / 收起运行日志">日志 ▴</button>
+  </div>
+  <div id="log">等待操作……</div>
+</footer>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const player = $("player"), overlay = $("overlay"), focusBox = $("focus");
+const liveCanvas = $("liveCanvas"), liveClip = $("liveClip");
 const cursorSvg = $("cursorSvg"), clickRings = $("clickRings");
-const ringPool = Array.from({ length: 6 }, () => {
+const liveCursorSvg = $("liveCursorSvg"), liveClickRings = $("liveClickRings");
+const makeRingPool = (parent) => Array.from({ length: 6 }, () => {
   const el = document.createElement("div");
   el.className = "click-ring";
-  clickRings.appendChild(el);
+  parent.appendChild(el);
   return el;
 });
+const ringPool = makeRingPool(clickRings);
+const liveRingPool = makeRingPool(liveClickRings);
 
-let S = { task: null, projects: [] };
-let projName = null;      // rec-20261229-105010.ssproj
-let proj = null;          // recordings/rec-20261229-105010.ssproj
-let doc = null;           // /api/project 的完整状态
-let mode = "edit";        // edit(原始+焦点框) | render(成片)
-let cur = 0;              // 播放头（秒）
+let S = { task: null, projects: [], hotkey: "" };
+let projName = null;
+let proj = null;
+let doc = null;
+let mode = "live";
+let cur = 0;
 let selSeg = -1;
 let drag = null;
 let saveTimer = null;
 let lastTaskState = "";
 let listSig = "";
+let cdTimer = null;
+let trimDrag = null;
+let lastAutoZoomed = "";
+
+// 精选渐变背景预设
+const BG_PRESETS = [
+  { name: "深空午夜", a: "#1a1a2e", b: "#0f3460" },
+  { name: "极光紫蓝", a: "#312e81", b: "#0ea5e9" },
+  { name: "日落暖橘", a: "#7c2d12", b: "#f97316" },
+  { name: "玫瑰霓虹", a: "#831843", b: "#6366f1" },
+  { name: "翡翠极光", a: "#064e3b", b: "#0d9488" },
+  { name: "雾紫柔光", a: "#4c1d95", b: "#ec4899" },
+  { name: "冰川灰蓝", a: "#334155", b: "#0f172a" },
+  { name: "纯黑影院", a: "#18181b", b: "#09090b" },
+];
+
+// ---------------------------------------------------------------- 标签与日志抽屉
+$("sideTabs").addEventListener("click", (e) => {
+  const btn = e.target.closest(".tab");
+  if (!btn) return;
+  const tab = btn.dataset.tab;
+  document.querySelectorAll(".tab").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  document.querySelectorAll(".pane").forEach(p => p.classList.toggle("on", p.dataset.pane === tab));
+});
+
+$("btnToggleLog").onclick = () => {
+  const open = $("logWrap").classList.toggle("open");
+  $("btnToggleLog").textContent = open ? "日志 ▾" : "日志 ▴";
+  if (mode === "edit") syncOverlay();
+  paint();
+};
+
+function renderSwatches() {
+  const box = $("bgSwatches");
+  box.innerHTML = "";
+  const curA = ($("bgFrom").value || "").toLowerCase();
+  const curB = ($("bgTo").value || "").toLowerCase();
+  for (const pr of BG_PRESETS) {
+    const b = document.createElement("button");
+    b.className = "swatch" + (pr.a === curA && pr.b === curB ? " on" : "");
+    b.title = pr.name;
+    b.style.background = `linear-gradient(135deg, ${pr.a}, ${pr.b})`;
+    b.onclick = () => {
+      $("bgFrom").value = pr.a;
+      $("bgTo").value = pr.b;
+      renderSwatches();
+      if (doc) {
+        doc.settings.bgFrom = pr.a;
+        doc.settings.bgTo = pr.b;
+        paint();
+        queueSettingsSave();
+      }
+    };
+    box.appendChild(b);
+  }
+}
+renderSwatches();
 
 // ---------------------------------------------------------------- 格式化
 const fmtDur = (us) => {
   const s = (us || 0) / 1e6;
   return s >= 60 ? `${Math.floor(s/60)}m${(s%60).toFixed(0)}s` : `${s.toFixed(1)}s`;
 };
-const fmtSize = (b) => !b ? "—" : (b > 1048576 ? (b/1048576).toFixed(1)+" MB" : (b/1024).toFixed(0)+" KB");
 const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
 const D = () => doc ? (doc.zoom.durationUs || doc.durationUs || 0) / 1e6 : 0;
 const FPS = () => doc ? (doc.zoom.fps || 60) : 60;
 
+const ICO_DIR = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+const ICO_DEL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6m3 0V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/></svg>';
+
 // ---------------------------------------------------------------- 列表
 function renderList() {
-  const sig = JSON.stringify(S.projects);
-  if (sig === listSig) return;            // 800ms 轮询不重建 DOM
+  const sig = JSON.stringify(S.projects) + "|" + (projName || "");
+  if (sig === listSig) return;
   listSig = sig;
+  $("projCount").textContent = String(S.projects.length);
   const box = $("items");
   box.innerHTML = "";
   if (!S.projects.length) {
-    box.innerHTML = '<div class="hint" style="padding:2px 6px">还没有录制</div>';
+    box.innerHTML = '<div class="hint" style="padding:14px 8px;text-align:center">还没有录制项目</div>';
     return;
   }
   for (const p of S.projects) {
     const d = document.createElement("div");
     d.className = "item" + (p.name === projName ? " active" : "");
-    const tag = !p.hasRender ? "" :
-      (p.renderStale ? ' · <span style="color:#ffcc80">待重出</span>'
-                     : ' · <span style="color:var(--ok)">已成片</span>');
-    const aTag = p.audioTracks ? ` · 音轨 ${p.audioTracks}` : "";
-    d.innerHTML = `<div class="n">${p.name.replace('.ssproj','')}</div>
-      <div class="m">${fmtDur(p.durationUs)} · ${p.frameCount} 帧 · ${p.encoder||''}${aTag}${tag}</div>`;
+    const statusPill = !p.hasRender ? "" :
+      (p.renderStale ? '<span class="pill warn">待重出</span>'
+                     : '<span class="pill ok">已成片</span>');
+    const aPill = p.audioTracks ? `<span class="pill">音轨 ${p.audioTracks}</span>` : "";
+    const shortName = p.name.replace(".ssproj", "");
+    d.innerHTML = `<div class="item-head"><div class="n" title="${shortName}">${shortName}</div>
+      <div class="item-acts">
+        <button class="item-btn open" title="打开所在文件夹">${ICO_DIR}</button>
+        <button class="item-btn del" title="删除此录制">${ICO_DEL}</button>
+      </div></div>
+      <div class="m"><span class="mono">${fmtDur(p.durationUs)}</span><span>${p.frameCount} 帧</span>${aPill}${statusPill}</div>`;
     d.onclick = () => select(p);
+    d.querySelector(".open").onclick = (e) => { e.stopPropagation(); openProjectDir(p); };
+    d.querySelector(".del").onclick = (e) => { e.stopPropagation(); deleteProject(p); };
     box.appendChild(d);
   }
+}
+
+function updateModeButtons() {
+  const p = S.projects.find(x => x.name === projName);
+  const hasProj = !!proj;
+  const hasRender = !!(p && p.hasRender);
+  $("btnModeLive").disabled = !hasProj;
+  $("btnModeEdit").disabled = !hasProj;
+  $("btnModeRender").disabled = !hasRender;
+  $("btnModeLive").classList.toggle("on", hasProj && mode === "live");
+  $("btnModeEdit").classList.toggle("on", hasProj && mode === "edit");
+  $("btnModeRender").classList.toggle("on", hasProj && mode === "render");
+}
+
+function resetLiveStyles() {
+  liveCanvas.classList.remove("on");
+  liveCanvas.style.cssText = "";
+  liveClip.style.cssText = "";
+  player.style.position = "";
+  player.style.width = "";
+  player.style.height = "";
+  player.style.transform = "";
+}
+
+function clearSelection() {
+  player.pause();
+  player.removeAttribute("src");
+  player.load();
+  resetLiveStyles();
+  player.style.display = "none";
+  overlay.style.display = "none";
+  $("empty").style.display = "";
+  projName = null;
+  proj = null;
+  doc = null;
+  mode = "live";
+  selSeg = -1;
+  cur = 0;
+  updateModeButtons();
+  $("btnOpenDir").disabled = true;
+  $("btnZoom").disabled = true;
+  $("btnRender").disabled = true;
+  $("btnUndo").disabled = true;
+  $("btnRedo").disabled = true;
+  $("btnTrimIn").disabled = true;
+  $("btnTrimOut").disabled = true;
+  $("btnTrimReset").disabled = true;
+  $("trimIn").style.display = "none";
+  $("trimOut").style.display = "none";
+  $("trimMaskL").style.width = "0";
+  $("trimMaskR").style.width = "0";
+  $("timeRead").textContent = "0.000s";
+  $("frameInfo").textContent = "选中项目后显示画布几何参数";
+  $("audioInfo").textContent = "无音频轨";
+  $("segInfo").textContent = "当前时间不在任何缩放段内";
+  $("segScale").value = "";
+  $("segScale").disabled = true;
+  $("segScaleSlider").disabled = true;
+  $("segScaleVal").textContent = "—";
+  $("segW").value = "";
+  $("segW").disabled = true;
+  $("segH").value = "";
+  $("segH").disabled = true;
+  document.querySelectorAll("#segRatios button").forEach(b => { b.disabled = true; b.classList.remove("on"); });
+  $("segRange").textContent = "";
+  $("btnDelSeg").disabled = true;
+  $("tlInfo").textContent = "—";
+  $("ruler").innerHTML = "";
+  $("segs").innerHTML = "";
+  paintPlayhead();
+}
+
+async function openProjectDir(p) {
+  await post("/api/project/open", { proj: `recordings/${p.name}` });
+}
+
+async function deleteProject(p) {
+  if (S.task && S.task.state === "running") {
+    toast("任务运行中，暂不能删除项目", true);
+    return;
+  }
+  const shortName = p.name.replace(".ssproj", "");
+  if (!confirm(`确定要删除「${shortName}」吗？\n录制原片和已导出成片都会被永久删除，无法恢复。`)) return;
+  const wasActive = p.name === projName;
+  if (wasActive) {
+    clearSelection();
+    await new Promise(r => setTimeout(r, 100));
+  }
+  const r = await post("/api/project/delete", { proj: `recordings/${p.name}` });
+  if (!r || !r.ok) return;
+  S.projects = r.projects || [];
+  listSig = "";
+  renderList();
+  if (wasActive && S.projects.length) await select(S.projects[0]);
+  toast("已删除：" + shortName);
 }
 
 // ---------------------------------------------------------------- 载入
@@ -346,15 +1047,16 @@ async function select(p) {
   if (proj && doc && projName === p.name) { renderList(); return; }
   projName = p.name;
   proj = `recordings/${p.name}`;
-  mode = "edit";
+  mode = "live";
   selSeg = -1;
   cur = 0;
   player.pause();
+  listSig = "";
   renderList();
   $("empty").style.display = "none";
   $("player").style.display = "block";
-  $("btnMode").disabled = !p.hasRender;
-  $("btnMode").textContent = "预览：原始";
+  $("btnOpenDir").disabled = false;
+  updateModeButtons();
   setVideoSrc(editSrc(p), 0);
   await loadDoc();
 }
@@ -367,7 +1069,7 @@ function setVideoSrc(src, seekTo) {
   v.src = src;
   v.onloadedmetadata = () => {
     v.currentTime = clamp(seekTo || 0, 0, Math.max(0, (v.duration || 0) - 0.01));
-    syncOverlay();
+    if (mode === "edit") syncOverlay();
     paint();
   };
 }
@@ -376,9 +1078,9 @@ async function loadDoc() {
   try {
     const r = await fetch(`/api/project?proj=${encodeURIComponent(proj)}`);
     const j = await r.json();
-    if (!r.ok) { toast("打开项目失败: " + (j.error || r.status)); return; }
+    if (!r.ok) { toast("打开项目失败: " + (j.error || r.status), true); return; }
     applyDoc(j, true);
-  } catch (e) { toast("打开项目失败: " + e); }
+  } catch (e) { toast("打开项目失败: " + e, true); }
 }
 
 function applyDoc(st, syncInputs) {
@@ -397,22 +1099,32 @@ function fillSettings() {
   $("padding").value = s.padding;
   $("padVal").textContent = s.padding + "px";
   $("radius").value = s.radius;
+  $("radVal").textContent = s.radius + "px";
   $("bgFrom").value = s.bgFrom;
   $("bgTo").value = s.bgTo;
+  renderSwatches();
   $("canvas").value = s.canvas || "";
-  // 取景比例：预设里有的直接选中，否则落到"自定义"并填数值
   const asp = s.aspect || "";
   const isPreset = asp !== "" && [...$("aspect").options].some(o => o.value === asp);
   $("aspect").value = asp === "" ? "" : (isPreset ? asp : "custom");
   $("aspectCustomRow").style.display = $("aspect").value === "custom" ? "" : "none";
   $("aspectCustom").value = asp !== "" && !isPreset ? asp : "";
+  $("zoomMode").value = s.zoomMode || "smart";
   $("mblur").checked = !!s.motionBlur;
   $("mbStrength").value = s.blurStrength ?? 0.5;
-  $("mbVal").textContent = Math.round(($("mbStrength").value) * 100) + "%";
+  $("mbVal").textContent = Math.round((+$("mbStrength").value) * 100) + "%";
+  const c = s.cursor || {};
+  $("curVis").checked = c.visible !== false;
+  $("curSmooth").checked = c.smooth !== false;
+  $("curPulse").checked = c.clickPulse !== false;
+  $("curSize").value = c.size ?? 1.0;
+  $("curSizeVal").textContent = Math.round((+$("curSize").value) * 100) + "%";
   const a = s.audio || {};
   $("sysVol").value = (a.system || {}).volume ?? 0.8;
+  $("sysVolVal").textContent = Math.round((+$("sysVol").value) * 100) + "%";
   $("sysMute").checked = !!(a.system || {}).muted;
   $("micVol").value = (a.mic || {}).volume ?? 1;
+  $("micVolVal").textContent = Math.round((+$("micVol").value) * 100) + "%";
   $("micMute").checked = !!(a.mic || {}).muted;
   $("micDenoise").checked = !!(a.mic || {}).denoise;
   $("micOffset").value = (a.mic || {}).offsetMs ?? 0;
@@ -420,29 +1132,27 @@ function fillSettings() {
   updateFrameInfo();
 }
 
-// 取景比例 / 画布 / 内容区的关系必须一眼能看见：它们是三件不同的事
 function updateFrameInfo() {
-  if (!doc) { $("frameInfo").textContent = ""; return; }
+  if (!doc) { $("frameInfo").textContent = "选中项目后显示画布几何参数"; return; }
   const [cw, ch] = doc.canvas || [doc.width, doc.height];
   const [, , ox, oy] = doc.content || [cw, ch, 0, 0];
   const iw = doc.content ? doc.content[0] : cw, ih = doc.content ? doc.content[1] : ch;
   const bars = [];
-  if (ox > 0) bars.push(`左右各留 ${ox}px`);
-  if (oy > 0) bars.push(`上下各留 ${oy}px`);
+  if (ox > 0) bars.push(`左右留白 ${ox}px`);
+  if (oy > 0) bars.push(`上下留白 ${oy}px`);
   $("frameInfo").innerHTML =
-    `取景 <b>${doc.aspect || "录制原比例"}</b> · 1× 窗口 ` +
-    `${Math.round(doc.fitW)}×${Math.round(doc.fitH)}<br>` +
-    `画布 ${cw}×${ch} · 内容 ${iw}×${ih}` +
-    (bars.length ? `（${bars.join("，")}）` : "") +
-    `<br>倍率 ${(doc.minScale || 1).toFixed(2)}–${(doc.maxScale || 2).toFixed(2)}×`;
+    `取景 <b>${doc.aspect || "原比例"}</b> · 1× 窗口 ${Math.round(doc.fitW)}×${Math.round(doc.fitH)}<br>` +
+    `画布 <b>${cw}×${ch}</b> · 内容 ${iw}×${ih}` +
+    (bars.length ? `<br>${bars.join(" · ")}` : "") +
+    `<br>倍率范围 ${(doc.minScale || 1).toFixed(2)}–${(doc.maxScale || 2).toFixed(2)}×`;
 }
 
 function renderAudioInfo() {
   const t = (doc && doc.audioTracks) || [];
   $("audioInfo").textContent = t.length
-    ? "音轨: " + t.map(x => (x.kind === "mic" ? "麦克风" : "系统") +
+    ? "已录音轨：" + t.map(x => (x.kind === "mic" ? "麦克风" : "系统声音") +
         " " + (x.durationUs / 1e6).toFixed(1) + "s").join(" + ")
-    : "无音频轨（录制时可选择设备）";
+    : "无音频轨（录制时可在「录制」页选择麦克风或系统设备）";
 }
 
 function updateUndo() {
@@ -450,14 +1160,96 @@ function updateUndo() {
   $("btnRedo").disabled = !doc || !doc.canRedo;
 }
 
-// ---------------------------------------------------------------- 时间轴
+// ---------------------------------------------------------------- 裁剪与时间轴
+function trimBounds() {
+  const Ds = D();
+  if (!doc || Ds <= 0) return [0, 0];
+  const tr = (doc.settings && doc.settings.trim) || {};
+  const s = clamp(Number(tr.start || 0), 0, Math.max(0, Ds - 0.3));
+  const eRaw = Number(tr.end || 0);
+  const e = eRaw > 0 ? clamp(eRaw, Math.min(Ds, s + 0.3), Ds) : Ds;
+  return [s, e];
+}
+
+function paintTrim() {
+  const Ds = D();
+  const has = !!(doc && Ds > 0);
+  $("btnTrimIn").disabled = !has;
+  $("btnTrimOut").disabled = !has;
+  if (!has) {
+    $("trimIn").style.display = "none";
+    $("trimOut").style.display = "none";
+    $("trimMaskL").style.width = "0";
+    $("trimMaskR").style.width = "0";
+    $("btnTrimReset").disabled = true;
+    return;
+  }
+  const [ts, te] = trimDrag ? [trimDrag.s, trimDrag.e] : trimBounds();
+  const lp = (ts / Ds) * 100;
+  const rp = (te / Ds) * 100;
+  $("trimMaskL").style.width = lp + "%";
+  $("trimMaskR").style.width = Math.max(0, 100 - rp) + "%";
+  $("trimIn").style.display = "flex";
+  $("trimOut").style.display = "flex";
+  $("trimIn").style.left = lp + "%";
+  $("trimOut").style.left = rp + "%";
+  $("trimIn").title = `裁剪起点 ${ts.toFixed(2)}s（拖动调整）`;
+  $("trimOut").title = `裁剪终点 ${te.toFixed(2)}s（拖动调整）`;
+  const trimmed = ts > 0.01 || te < Ds - 0.01;
+  $("btnTrimReset").disabled = !trimmed;
+  const trimTxt = trimmed ? ` · 裁剪 ${ts.toFixed(2)}–${te.toFixed(2)}s（保留 ${(te - ts).toFixed(2)}s）` : "";
+  $("tlInfo").textContent = `${Ds.toFixed(2)}s · ${doc.segments.length} 段${trimTxt}`;
+}
+
+async function saveTrim(s, e) {
+  if (!doc || !proj) return;
+  const Ds = D();
+  s = clamp(s, 0, Math.max(0, Ds - 0.3));
+  e = clamp(e, Math.min(Ds, s + 0.3), Ds);
+  doc.settings.trim = { start: +s.toFixed(3), end: +e.toFixed(3) };
+  paintTrim();
+  const r = await post("/api/settings", { proj, trim: doc.settings.trim });
+  if (r && r.settings) { applyDoc(r, false); updateUndo(); }
+  listSig = "";
+}
+
+function bindTrimHandle(el, which) {
+  el.onpointerdown = (e) => {
+    if (!doc) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const [s, en] = trimBounds();
+    trimDrag = { which, s, e: en };
+    el.setPointerCapture && el.setPointerCapture(e.pointerId);
+    const onMove = (ev) => {
+      if (!trimDrag) return;
+      const Ds = D();
+      const t = timeFromEvent(ev);
+      if (trimDrag.which === "in") trimDrag.s = clamp(t, 0, Math.max(0, trimDrag.e - 0.3));
+      else trimDrag.e = clamp(t, Math.min(Ds, trimDrag.s + 0.3), Ds);
+      paintTrim();
+    };
+    const onUp = async () => {
+      window.removeEventListener("pointermove", onMove);
+      const td = trimDrag;
+      trimDrag = null;
+      if (td) await saveTrim(td.s, td.e);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp, { once: true });
+  };
+}
+bindTrimHandle($("trimIn"), "in");
+bindTrimHandle($("trimOut"), "out");
+
+$("btnTrimIn").onclick = () => { if (doc) { const [, e] = trimBounds(); saveTrim(Math.min(cur, e - 0.3), e); } };
+$("btnTrimOut").onclick = () => { if (doc) { const [s] = trimBounds(); saveTrim(s, Math.max(cur, s + 0.3)); } };
+$("btnTrimReset").onclick = () => { if (doc) saveTrim(0, D()); };
+
 function renderTimeline() {
   const Ds = D();
-  $("tlInfo").textContent = doc
-    ? `${Ds.toFixed(2)}s · ${doc.segments.length} 段 · ${doc.zoom.frames.length} 帧查表`
-    : "—";
+  paintTrim();
 
-  // 刻度：挑一个让刻度数 ≤ 24 的步长
   const steps = [0.1,0.2,0.5,1,2,5,10,15,30,60,120,300,600];
   const step = steps.find(s => Ds / s <= 24) || 600;
   const ruler = $("ruler");
@@ -475,24 +1267,20 @@ function renderTimeline() {
   segs.innerHTML = "";
   doc && doc.segments.forEach((s, i) => {
     const d = document.createElement("div");
-    d.className = "seg" + (i === selSeg ? " sel" : "");
+    const kindCls = s.manual ? " manual" : (s.hasClick ? "" : " dwell");
+    const kindTxt = s.manual ? "手动" : (s.hasClick ? "点击" : "停顿");
+    d.className = "seg" + kindCls + (i === selSeg ? " sel" : "");
     d.style.left = (s.t0 / Ds * 100) + "%";
-    d.style.width = Math.max(0.6, (s.t1 - s.t0) / Ds * 100) + "%";
+    d.style.width = Math.max(0.8, (s.t1 - s.t0) / Ds * 100) + "%";
     d.textContent = s.scale.toFixed(2) + "×";
-    d.title = `${s.t0.toFixed(2)}s → ${s.t1.toFixed(2)}s  ${s.scale.toFixed(2)}×  ` +
-      `(${Math.round(s.cx)}, ${Math.round(s.cy)})　拖两端改时长`;
+    d.title = `[${kindTxt}] ${s.t0.toFixed(2)}s → ${s.t1.toFixed(2)}s · ${s.scale.toFixed(2)}× · (${Math.round(s.cx)}, ${Math.round(s.cy)})  拖两端改时长`;
     segHandlers(d, i, s);
     segs.appendChild(d);
   });
   paint();
 }
 
-// 段的左右边缘各留一条热区：拖它改起止时间。以前段时间只能"删了重建"，
-// 手调时长根本做不到——这是"手动操作别扭"里最难受的一条。
-// 拖动期间把 pointermove/up 挂到 window 上：鼠标滑出段外（段很窄时必然发生）
-// 也能继续跟手，松手一定收尾。
 let segDrag = null;
-
 function segHandlers(el, i, s) {
   el.onpointerdown = (e) => {
     if (!doc) return;
@@ -501,7 +1289,7 @@ function segHandlers(el, i, s) {
     const zw = Math.min(9, Math.max(4, r.width / 3));
     const edge = e.clientX - r.left <= zw ? "l"
       : (r.right - e.clientX <= zw ? "r" : null);
-    if (!edge) {                                  // 段体：点一下选中并跳到段中
+    if (!edge) {
       selSeg = i;
       seek((s.t0 + s.t1) / 2);
       renderTimeline();
@@ -509,8 +1297,7 @@ function segHandlers(el, i, s) {
       return;
     }
     e.preventDefault();
-    segDrag = { i, edge, x0: e.clientX, t0: s.t0, t1: s.t1,
-                t0n: s.t0, t1n: s.t1, el };
+    segDrag = { i, edge, x0: e.clientX, t0: s.t0, t1: s.t1, t0n: s.t0, t1n: s.t1, el };
     el.setPointerCapture && el.setPointerCapture(e.pointerId);
     window.addEventListener("pointermove", onSegMove);
     window.addEventListener("pointerup", onSegUp, { once: true });
@@ -527,7 +1314,7 @@ function onSegMove(e) {
   else t1 = clamp(segDrag.t1 + dt, segDrag.t0 + 0.2, Ds);
   segDrag.t0n = t0; segDrag.t1n = t1;
   segDrag.el.style.left = (t0 / Ds * 100) + "%";
-  segDrag.el.style.width = Math.max(0.6, (t1 - t0) / Ds * 100) + "%";
+  segDrag.el.style.width = Math.max(0.8, (t1 - t0) / Ds * 100) + "%";
   segDrag.el.textContent = `${t0.toFixed(2)}–${t1.toFixed(2)}s`;
 }
 
@@ -555,7 +1342,7 @@ function seek(t) {
   paint();
 }
 
-// ---------------------------------------------------------------- 焦点框
+// ---------------------------------------------------------------- 焦点框与实时合成预览
 function frameAt(t) {
   if (!doc) return null;
   const fr = doc.zoom.frames;
@@ -582,123 +1369,204 @@ function syncOverlay() {
   overlay.style.height = vr.height + "px";
 }
 
-// 视口尺寸 = fit / scale（fit 见 autozoom.fit_size，后端算好直接给）
 function fitWH() {
   const W = doc.zoom.width, H = doc.zoom.height;
   return [doc.fitW || W, doc.fitH || H];
 }
 
-function paintBox(cx, cy, scale, off) {
+function frameVWVH(f) {
+  const [fw, fh] = fitWH();
+  if (f && f.length >= 6 && f[4] && f[5]) return [f[4], f[5]];
+  const sc = Math.max(1, (f && f[3]) || 1);
+  return [fw / sc, fh / sc];
+}
+
+function segVWVH(seg) {
+  const [fw, fh] = fitWH();
+  if (seg && seg.vw && seg.vh) return [seg.vw, seg.vh];
+  const sc = Math.max(1, (seg && seg.scale) || 1);
+  return [fw / sc, fh / sc];
+}
+
+function paintBox(cx, cy, vw, vh, off) {
   const W = doc.zoom.width, H = doc.zoom.height;
   const [fw, fh] = fitWH();
-  const vw = fw / scale, vh = fh / scale;
   const l = (cx - vw / 2) / W, t = (cy - vh / 2) / H;
   focusBox.style.left = (l * 100) + "%";
   focusBox.style.top = (t * 100) + "%";
   focusBox.style.width = (vw / W * 100) + "%";
   focusBox.style.height = (vh / H * 100) + "%";
   focusBox.classList.toggle("off", !!off);
+  const eff = Math.sqrt((fw / Math.max(1, vw)) * (fh / Math.max(1, vh)));
+  $("focusTag").textContent = `${Math.round(vw)}×${Math.round(vh)} · ${eff.toFixed(2)}×`;
 }
 
-function paintCursor(t) {
+function sampleCursor(t) {
   const curData = doc && doc.cursor;
   const track = curData && curData.track;
   const W = doc ? doc.width : 0, H = doc ? doc.height : 0;
-  const ow = overlay.clientWidth || 0, oh = overlay.clientHeight || 0;
-  if (!track || !track.length || W <= 0 || H <= 0 || ow <= 0 || oh <= 0) {
-    cursorSvg.style.display = "none";
-    for (const el of ringPool) el.style.display = "none";
-    return;
-  }
+  if (!track || !track.length || W <= 0 || H <= 0) return null;
   const cfps = curData.fps || FPS();
   const idx = clamp(t * cfps, 0, track.length - 1);
   const i0 = Math.floor(idx), i1 = Math.min(track.length - 1, i0 + 1);
   const f = idx - i0;
   const a = track[i0], b = track[i1];
-  let cx = 0, cy = 0, vis = false;
-  if (a && a[2]) {
-    if (b && b[2] && i1 > i0) {
-      cx = a[0] + (b[0] - a[0]) * f;
-      cy = a[1] + (b[1] - a[1]) * f;
-    } else {
-      cx = a[0]; cy = a[1];
-    }
-    vis = cx >= -40 && cx <= W + 40 && cy >= -40 && cy <= H + 40;
+  if (!a || !a[2]) return null;
+  const cx = (b && b[2] && i1 > i0) ? a[0] + (b[0] - a[0]) * f : a[0];
+  const cy = (b && b[2] && i1 > i0) ? a[1] + (b[1] - a[1]) * f : a[1];
+  if (cx < -40 || cx > W + 40 || cy < -40 || cy > H + 40) return null;
+  return [cx, cy];
+}
+
+function paintCursorOn(t, svgEl, rings, vx, vy, vw, vh, outW, outH) {
+  const cSet = (doc && doc.settings && doc.settings.cursor) || {};
+  if (cSet.visible === false || outW <= 0 || outH <= 0 || vw <= 0 || vh <= 0) {
+    svgEl.style.display = "none";
+    for (const el of rings) el.style.display = "none";
+    return;
   }
-  if (vis) {
-    const ch = Math.max(14, 44 * (oh / H));
-    cursorSvg.style.display = "block";
-    cursorSvg.style.height = ch.toFixed(1) + "px";
-    cursorSvg.style.width = (ch * 0.72).toFixed(1) + "px";
-    cursorSvg.style.left = (cx / W * 100) + "%";
-    cursorSvg.style.top = (cy / H * 100) + "%";
+  const cSize = clamp(Number(cSet.size ?? 1.0), 0.5, 2.0);
+  const kOut = outW / vw;
+  const pos = sampleCursor(t);
+  if (pos) {
+    const rx = (pos[0] - vx) / vw, ry = (pos[1] - vy) / vh;
+    if (rx >= -0.05 && rx <= 1.05 && ry >= -0.05 && ry <= 1.05) {
+      const ch = Math.max(12, 44 * cSize * kOut);
+      svgEl.style.display = "block";
+      svgEl.style.height = ch.toFixed(1) + "px";
+      svgEl.style.width = (ch * 0.72).toFixed(1) + "px";
+      svgEl.style.left = (rx * 100) + "%";
+      svgEl.style.top = (ry * 100) + "%";
+    } else {
+      svgEl.style.display = "none";
+    }
   } else {
-    cursorSvg.style.display = "none";
+    svgEl.style.display = "none";
   }
 
-  // 点击脉冲波纹（与 cursorfx.click_pulse 一致：0.32s 扩散淡出）
-  const clicks = curData.clicks || [];
+  const clicks = (cSet.clickPulse !== false && doc && doc.cursor && doc.cursor.clicks) || [];
   let used = 0;
-  const scaleK = ow / W;
-  for (let i = 0; i < clicks.length && used < ringPool.length; i++) {
+  for (let i = 0; i < clicks.length && used < rings.length; i++) {
     const age = t - clicks[i][0];
     if (age < 0 || age > 0.32) continue;
+    const rx = (clicks[i][1] - vx) / vw, ry = (clicks[i][2] - vy) / vh;
+    if (rx < -0.15 || rx > 1.15 || ry < -0.15 || ry > 1.15) continue;
     const k = age / 0.32;
-    const rPx = (10 + 34 * k) * scaleK;
-    const el = ringPool[used++];
+    const rPx = (10 + 34 * k) * kOut;
+    const el = rings[used++];
     el.style.display = "block";
-    el.style.left = (clicks[i][1] / W * 100) + "%";
-    el.style.top = (clicks[i][2] / H * 100) + "%";
+    el.style.left = (rx * 100) + "%";
+    el.style.top = (ry * 100) + "%";
     el.style.width = (rPx * 2).toFixed(1) + "px";
     el.style.height = (rPx * 2).toFixed(1) + "px";
-    el.style.borderWidth = Math.max(1.5, (2 + 3 * k) * scaleK).toFixed(1) + "px";
+    el.style.borderWidth = Math.max(1.5, (2 + 3 * k) * kOut).toFixed(1) + "px";
     el.style.opacity = (0.85 * Math.pow(1 - k, 1.4)).toFixed(3);
   }
-  for (let i = used; i < ringPool.length; i++) ringPool[i].style.display = "none";
+  for (let i = used; i < rings.length; i++) rings[i].style.display = "none";
+}
+
+function paintLive(t) {
+  const s = doc.settings;
+  const W = doc.width, H = doc.height;
+  const [cw, ch] = doc.canvas || [W, H];
+  const f = frameAt(t);
+  const [vw, vh] = frameVWVH(f);
+  const pad = clamp(Number(s.padding ?? 96), 0, 400);
+  // 内容画框随本帧视口比例平滑变形，零拉伸！
+  const asp = vw / Math.max(1, vh);
+  let iw = Math.max(2, cw - 2 * pad), ih = Math.round(iw / asp);
+  if (ih > ch - 2 * pad) { ih = Math.max(2, ch - 2 * pad); iw = Math.round(ih * asp); }
+  const ox = Math.floor((cw - iw) / 2), oy = Math.floor((ch - ih) / 2);
+
+  const st = $("stage").getBoundingClientRect();
+  const availW = Math.max(100, st.width - 32), availH = Math.max(100, st.height - 32);
+  const ds = Math.min(availW / cw, availH / ch);
+  const pvW = cw * ds, pvH = ch * ds;
+  const clW = iw * ds, clH = ih * ds;
+  const rad = clamp(Number(s.radius ?? 24), 0, 120);
+
+  liveCanvas.classList.add("on");
+  liveCanvas.style.width = pvW.toFixed(1) + "px";
+  liveCanvas.style.height = pvH.toFixed(1) + "px";
+  liveCanvas.style.background = `linear-gradient(180deg, ${s.bgFrom || "#1a1a2e"}, ${s.bgTo || "#0f3460"})`;
+
+  liveClip.style.left = (ox * ds).toFixed(1) + "px";
+  liveClip.style.top = (oy * ds).toFixed(1) + "px";
+  liveClip.style.width = clW.toFixed(1) + "px";
+  liveClip.style.height = clH.toFixed(1) + "px";
+  liveClip.style.borderRadius = (rad * ds).toFixed(1) + "px";
+  liveClip.style.boxShadow =
+    `0 ${(24 * ds).toFixed(1)}px ${(Math.max(12, rad * 2) * ds).toFixed(1)}px rgba(0, 0, 0, .5)`;
+
+  const cx = clamp(f[1], vw / 2, W - vw / 2);
+  const cy = clamp(f[2], vh / 2, H - vh / 2);
+  const vx = cx - vw / 2, vy = cy - vh / 2;
+  const kx = clW / vw, ky = clH / vh;
+
+  player.style.width = (W * kx).toFixed(2) + "px";
+  player.style.height = (H * ky).toFixed(2) + "px";
+  player.style.transform = `translate3d(${(-vx * kx).toFixed(2)}px, ${(-vy * ky).toFixed(2)}px, 0)`;
+
+  paintCursorOn(t, liveCursorSvg, liveRingPool, vx, vy, vw, vh, clW, clH);
 }
 
 function paint() {
   if (!doc) return;
   const editing = mode === "edit";
+  const living = mode === "live";
   overlay.style.display = editing ? "block" : "none";
-  if (editing) {
-    syncOverlay();
-    if (drag) paintBox(drag.cx, drag.cy, drag.scale, false);
-    else {
-      const f = frameAt(cur);
-      paintBox(f[1], f[2], f[3], activeSeg(cur) < 0);
+  if (living) {
+    paintLive(cur);
+  } else {
+    resetLiveStyles();
+    if (editing) {
+      syncOverlay();
+      if (drag) paintBox(drag.cx, drag.cy, drag.vw, drag.vh, false);
+      else {
+        const f = frameAt(cur);
+        const [vw, vh] = frameVWVH(f);
+        paintBox(f[1], f[2], vw, vh, activeSeg(cur) < 0);
+      }
+      paintCursorOn(cur, cursorSvg, ringPool, 0, 0, doc.width, doc.height,
+                    overlay.clientWidth || 0, overlay.clientHeight || 0);
     }
-    paintCursor(cur);
   }
   paintPlayhead();
   const f = frameAt(cur);
   $("timeRead").textContent =
-    `${cur.toFixed(3)}s / ${D().toFixed(3)}s  ·  f ${Math.round(cur * FPS())}` +
-    `  ·  ${f[3].toFixed(2)}×`;
+    `${cur.toFixed(2)}s / ${D().toFixed(2)}s · ${f[3].toFixed(2)}×`;
 }
 
-function setFocusDragVisual(on) {
-  focusBox.style.cursor = on ? "grabbing" : "move";
-}
+function setFocusDragVisual(on) { focusBox.style.cursor = on ? "grabbing" : "move"; }
 
 focusBox.addEventListener("pointerdown", (e) => {
   if (!doc || mode !== "edit") return;
   const i = activeSeg(cur);
   const f = frameAt(cur);
   const rect = overlay.getBoundingClientRect();
+  const [fw, fh] = fitWH();
+  let initCx, initCy, initVw, initVh;
+  if (i >= 0) {
+    initCx = doc.segments[i].cx;
+    initCy = doc.segments[i].cy;
+    [initVw, initVh] = segVWVH(doc.segments[i]);
+  } else {
+    const sc = Math.min(1.8, doc.maxScale || 1.8);
+    initCx = f[1]; initCy = f[2];
+    initVw = fw / sc; initVh = fh / sc;
+  }
   drag = {
     handle: e.target.dataset.h || null,
     idx: i,
-    cx: i >= 0 ? doc.segments[i].cx : f[1],
-    cy: i >= 0 ? doc.segments[i].cy : f[2],
-    scale: i >= 0 ? doc.segments[i].scale
-                  : Math.min(1.8, doc.maxScale || 1.8),
+    cx: initCx, cy: initCy, vw: initVw, vh: initVh,
+    // 记录拖前四条边，拖单边/拖角时锚住对边，手感跟手不乱跳
+    l0: initCx - initVw / 2, r0: initCx + initVw / 2,
+    t0: initCy - initVh / 2, b0: initCy + initVh / 2,
+    ratio0: initVw / Math.max(1, initVh),
     x0: e.clientX, y0: e.clientY,
-    // 两个轴的换算率分开算：取景比例和源比例不同时，它们本来就不相等
     pxX: doc.zoom.width / Math.max(1, rect.width),
     pxY: doc.zoom.height / Math.max(1, rect.height),
-    rect,
-    moved: false,
+    rect, moved: false,
   };
   focusBox.setPointerCapture(e.pointerId);
   e.preventDefault();
@@ -707,26 +1575,47 @@ focusBox.addEventListener("pointerdown", (e) => {
 focusBox.addEventListener("pointermove", (e) => {
   if (!drag) return;
   const W = doc.zoom.width, H = doc.zoom.height;
-  const [fw, fh] = fitWH();
+  const minP = doc.minViewPx || 120;
   if (!drag.moved && Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) < 2) return;
   drag.moved = true;
   setFocusDragVisual(true);
 
   if (drag.handle) {
-    // 角手柄：横向距离决定视口宽度 → scale。比例是锁死的（取景比例不因拖拽改变），
-    // 所以只用 x 轴计算：竖直方向交给比例去推，手感可预测。
-    const mx = (e.clientX - drag.rect.left) / Math.max(1, drag.rect.width) * W;
-    const halfW = Math.max(24, Math.abs(mx - drag.cx));
-    drag.scale = clamp(fw / (2 * halfW), doc.minScale || 1, doc.maxScale || 3);
+    const mx = clamp((e.clientX - drag.rect.left) / Math.max(1, drag.rect.width) * W, 0, W);
+    const my = clamp((e.clientY - drag.rect.top) / Math.max(1, drag.rect.height) * H, 0, H);
+    let l = drag.l0, r = drag.r0, t = drag.t0, b = drag.b0;
+    const h = drag.handle;
+    const isCorner = h.length === 2;
+    const lockRatio = isCorner && ($("segLockAspect").checked !== !!e.shiftKey);
+
+    if (h.includes("w")) l = Math.min(mx, r - minP);
+    if (h.includes("e")) r = Math.max(mx, l + minP);
+    if (h.includes("n")) t = Math.min(my, b - minP);
+    if (h.includes("s")) b = Math.max(my, t + minP);
+
+    if (lockRatio) {
+      // 等比拖角：锚定对角，按拖拽主导轴推另一边
+      let vw = Math.max(minP, r - l);
+      let vh = Math.max(minP, vw / drag.ratio0);
+      if (h.includes("n") && b - vh < 0) { vh = b; vw = vh * drag.ratio0; }
+      if (h.includes("s") && t + vh > H) { vh = H - t; vw = vh * drag.ratio0; }
+      if (h.includes("w") && r - vw < 0) { vw = r; vh = vw / drag.ratio0; }
+      if (h.includes("e") && l + vw > W) { vw = W - l; vh = vw / drag.ratio0; }
+      if (h.includes("w")) l = r - vw; else r = l + vw;
+      if (h.includes("n")) t = b - vh; else b = t + vh;
+    }
+
+    drag.vw = clamp(r - l, minP, W);
+    drag.vh = clamp(b - t, minP, H);
+    drag.cx = clamp((l + r) / 2, drag.vw / 2, W - drag.vw / 2);
+    drag.cy = clamp((t + b) / 2, drag.vh / 2, H - drag.vh / 2);
   } else {
     drag.cx += (e.clientX - drag.x0) * drag.pxX;
     drag.cy += (e.clientY - drag.y0) * drag.pxY;
     drag.x0 = e.clientX; drag.y0 = e.clientY;
+    drag.cx = clamp(drag.cx, drag.vw / 2, W - drag.vw / 2);
+    drag.cy = clamp(drag.cy, drag.vh / 2, H - drag.vh / 2);
   }
-  // 本地钳制，和 editor._normalize 规则一致
-  const hw = fw / (2 * drag.scale), hh = fh / (2 * drag.scale);
-  drag.cx = clamp(drag.cx, hw, W - hw);
-  drag.cy = clamp(drag.cy, hh, H - hh);
   paint();
 });
 
@@ -737,17 +1626,22 @@ async function commitDrag() {
   if (!d.moved) { paint(); return; }
   setFocusDragVisual(false);
   if (d.idx >= 0) {
-    await post("/api/zoom/move", {
-      proj, index: d.idx, cx: d.cx, cy: d.cy,
-      scale: d.handle ? d.scale : undefined,
-    });
+    const payload = { proj, index: d.idx, cx: d.cx, cy: d.cy };
+    if (d.handle) {
+      payload.vw = d.vw;
+      payload.vh = d.vh;
+    }
+    await post("/api/zoom/move", payload);
   } else {
-    const r = await post("/api/zoom/add", { proj, t: cur, cx: d.cx, cy: d.cy, scale: d.scale });
+    const [fw, fh] = fitWH();
+    const eff = Math.sqrt((fw / Math.max(1, d.vw)) * (fh / Math.max(1, d.vh)));
+    const payload = { proj, t: cur, cx: d.cx, cy: d.cy, scale: eff };
+    if (d.handle) { payload.vw = d.vw; payload.vh = d.vh; }
+    const r = await post("/api/zoom/add", payload);
     if (r && r.segments) selSeg = activeSeg(cur);
   }
   paint();
 }
-
 focusBox.addEventListener("pointerup", commitDrag);
 focusBox.addEventListener("pointercancel", commitDrag);
 
@@ -782,31 +1676,56 @@ trackEl.addEventListener("pointermove", (e) => { if (scrubbing) seek(timeFromEve
 trackEl.addEventListener("pointerup", () => { scrubbing = false; });
 trackEl.addEventListener("pointercancel", () => { scrubbing = false; });
 
-// ---------------------------------------------------------------- 侧栏
+// ---------------------------------------------------------------- 侧栏参数
 function updateSegPanel() {
   const i = selSeg >= 0 && doc ? selSeg : activeSeg(cur);
   const seg = doc && i >= 0 ? doc.segments[i] : null;
+  const rBtns = document.querySelectorAll("#segRatios button");
   if (!seg) {
-    $("segInfo").textContent = "当前时间不在任何缩放段内（拖动画面或双击新建）";
+    $("segInfo").textContent = "当前时间不在任何缩放段内（切到「调焦框」拖动画面或点下方新建）";
     $("segScale").value = "";
     $("segScale").disabled = true;
+    $("segScaleSlider").disabled = true;
+    $("segScaleVal").textContent = "—";
+    $("segW").value = "";
+    $("segW").disabled = true;
+    $("segH").value = "";
+    $("segH").disabled = true;
+    rBtns.forEach(b => { b.disabled = true; b.classList.remove("on"); });
     $("segRange").textContent = "";
     $("btnDelSeg").disabled = true;
     return;
   }
   selSeg = i;
-  const [fw, fh] = fitWH();
-  const vw = Math.round(fw / seg.scale), vh = Math.round(fh / seg.scale);
+  const [vw, vh] = segVWVH(seg);
+  const custom = !!(seg.vw && seg.vh);
+  const tag = seg.manual ? (custom ? "自由尺寸" : "手动锁定") : (seg.hasClick ? "点击触发" : "停顿聚焦");
+  const ratioStr = (vw / Math.max(1, vh)).toFixed(2);
   $("segInfo").innerHTML =
-    `段 ${i + 1}/${doc.segments.length} · ${seg.t0.toFixed(2)}s → ${seg.t1.toFixed(2)}s` +
-    `（${(seg.t1 - seg.t0).toFixed(2)}s）<br>` +
-    `中心 (${Math.round(seg.cx)}, ${Math.round(seg.cy)}) · 窗口 ${vw}×${vh}`;
-  const el = $("segScale");
-  el.disabled = false;
-  el.min = doc.minScale || 1;
-  el.max = doc.maxScale || 3;
-  el.value = seg.scale.toFixed(2);
-  $("segRange").textContent = `${(+el.min).toFixed(2)}–${(+el.max).toFixed(2)}×`;
+    `段 <b>${i + 1}/${doc.segments.length}</b>（${tag}）<br>` +
+    `${seg.t0.toFixed(2)}s → ${seg.t1.toFixed(2)}s（${(seg.t1 - seg.t0).toFixed(2)}s）<br>` +
+    `中心 (${Math.round(seg.cx)}, ${Math.round(seg.cy)}) · 框 ${Math.round(vw)}×${Math.round(vh)} (${ratioStr}:1)`;
+  const minS = doc.minScale || 1, maxS = doc.maxScale || 8;
+  const el = $("segScale"), sl = $("segScaleSlider");
+  el.disabled = false; sl.disabled = false;
+  el.min = sl.min = minS;
+  el.max = sl.max = maxS;
+  el.value = sl.value = seg.scale.toFixed(2);
+  $("segScaleVal").textContent = seg.scale.toFixed(2) + "×";
+  $("segRange").textContent = `${minS.toFixed(1)}–${maxS.toFixed(1)}×`;
+
+  const minP = doc.minViewPx || 120;
+  $("segW").disabled = false; $("segH").disabled = false;
+  $("segW").min = minP; $("segW").max = doc.width; $("segW").value = Math.round(vw);
+  $("segH").min = minP; $("segH").max = doc.height; $("segH").value = Math.round(vh);
+
+  const ratioMap = { "16:9": 16 / 9, "4:3": 4 / 3, "1:1": 1, "9:16": 9 / 16 };
+  rBtns.forEach(b => {
+    b.disabled = false;
+    const r = b.dataset.r;
+    if (r === "global") b.classList.toggle("on", !custom);
+    else b.classList.toggle("on", custom && Math.abs(vw / Math.max(1, vh) - ratioMap[r]) < 0.04);
+  });
   $("btnDelSeg").disabled = false;
 }
 
@@ -828,28 +1747,77 @@ $("btnDelSeg").onclick = async () => {
   updateSegPanel();
 };
 
-$("segScale").onchange = async () => {
+async function applySegScale(v) {
   const i = selSeg >= 0 ? selSeg : activeSeg(cur);
-  const v = parseFloat($("segScale").value);
   if (!doc || i < 0 || !isFinite(v)) return;
   await post("/api/zoom/move", { proj, index: i, scale: v });
+  renderTimeline();
   updateSegPanel();
+}
+$("segScale").onchange = () => applySegScale(parseFloat($("segScale").value));
+$("segScaleSlider").oninput = () => {
+  const v = parseFloat($("segScaleSlider").value);
+  $("segScale").value = v.toFixed(2);
+  $("segScaleVal").textContent = v.toFixed(2) + "×";
 };
+$("segScaleSlider").onchange = () => applySegScale(parseFloat($("segScaleSlider").value));
 
-// 参数改动 → 立即写回 project.json（350ms 防抖，避免拖数字时刷几十次）
+async function applySegWH() {
+  const i = selSeg >= 0 ? selSeg : activeSeg(cur);
+  const w = parseFloat($("segW").value), h = parseFloat($("segH").value);
+  if (!doc || i < 0 || !isFinite(w) || !isFinite(h)) return;
+  await post("/api/zoom/move", { proj, index: i, vw: w, vh: h });
+  renderTimeline();
+  updateSegPanel();
+}
+$("segW").onchange = applySegWH;
+$("segH").onchange = applySegWH;
+
+$("segRatios").addEventListener("click", async (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || btn.disabled || !doc) return;
+  const i = selSeg >= 0 ? selSeg : activeSeg(cur);
+  if (i < 0) return;
+  const r = btn.dataset.r;
+  if (r === "global") {
+    await post("/api/zoom/move", { proj, index: i, resetBox: true });
+  } else {
+    const [rw, rh] = r.split(":").map(Number);
+    const ratio = rw / rh;
+    const [cw, ch] = segVWVH(doc.segments[i]);
+    const area = cw * ch;
+    const minP = doc.minViewPx || 120;
+    let nvw = Math.sqrt(area * ratio), nvh = Math.sqrt(area / ratio);
+    if (nvw > doc.width) { nvw = doc.width; nvh = nvw / ratio; }
+    if (nvh > doc.height) { nvh = doc.height; nvw = nvh * ratio; }
+    nvw = clamp(nvw, minP, doc.width);
+    nvh = clamp(nvh, minP, doc.height);
+    await post("/api/zoom/move", { proj, index: i, vw: nvw, vh: nvh });
+  }
+  renderTimeline();
+  updateSegPanel();
+});
+
 function currentAspect() {
   const v = $("aspect").value;
-  if (v === "custom") return ($("aspectCustom").value || "").trim();
-  return v;
+  return v === "custom" ? ($("aspectCustom").value || "").trim() : v;
 }
 
 function queueSettingsSave() {
   if (!doc) return;
+  const [ts, te] = trimBounds();
   doc.settings = {
     padding: +$("padding").value, radius: +$("radius").value,
     bgFrom: $("bgFrom").value, bgTo: $("bgTo").value, canvas: $("canvas").value,
-    aspect: currentAspect(),
+    aspect: currentAspect(), zoomMode: $("zoomMode").value,
     motionBlur: $("mblur").checked, blurStrength: +$("mbStrength").value,
+    cursor: {
+      visible: $("curVis").checked,
+      size: +$("curSize").value,
+      smooth: $("curSmooth").checked,
+      clickPulse: $("curPulse").checked,
+    },
+    trim: { start: ts, end: te },
     audio: {
       system: { volume: +$("sysVol").value, muted: $("sysMute").checked },
       mic: {
@@ -860,38 +1828,72 @@ function queueSettingsSave() {
   };
   if (!isFinite(doc.settings.padding) || !isFinite(doc.settings.radius)) return;
   $("padVal").textContent = doc.settings.padding + "px";
+  $("radVal").textContent = doc.settings.radius + "px";
+  $("curSizeVal").textContent = Math.round(doc.settings.cursor.size * 100) + "%";
+  renderSwatches();
+  paint();
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const r = await post("/api/settings", { proj, ...doc.settings });
-    // 取景比例会连带改 fit / 倍率上限 / segments 的 scale，必须整份重新同步
     if (r && r.settings) { applyDoc(r, true); updateUndo(); }
-    listSig = "";             // 成片过期标记会变
-  }, 350);
+    listSig = "";
+  }, 300);
 }
+
 ["padding", "radius", "bgFrom", "bgTo", "canvas", "aspect", "aspectCustom",
- "mblur", "mbStrength",
+ "mblur", "mbStrength", "curVis", "curSmooth", "curPulse", "curSize",
  "sysVol", "micVol", "sysMute", "micMute", "micDenoise", "micOffset"].forEach(id => {
   $(id).addEventListener("change", queueSettingsSave);
   $(id).addEventListener("input", () => {
-    if (id === "mbStrength") $("mbVal").textContent =
-      Math.round(+$("mbStrength").value * 100) + "%";
+    if (id === "padding") $("padVal").textContent = $("padding").value + "px";
+    if (id === "radius") $("radVal").textContent = $("radius").value + "px";
+    if (id === "mbStrength") $("mbVal").textContent = Math.round(+$("mbStrength").value * 100) + "%";
+    if (id === "curSize") $("curSizeVal").textContent = Math.round(+$("curSize").value * 100) + "%";
+    if (id === "sysVol") $("sysVolVal").textContent = Math.round(+$("sysVol").value * 100) + "%";
+    if (id === "micVol") $("micVolVal").textContent = Math.round(+$("micVol").value * 100) + "%";
+    if (id === "bgFrom" || id === "bgTo") renderSwatches();
+    if (doc && ["padding", "radius", "bgFrom", "bgTo", "curSize"].includes(id)) {
+      doc.settings.padding = +$("padding").value;
+      doc.settings.radius = +$("radius").value;
+      doc.settings.bgFrom = $("bgFrom").value;
+      doc.settings.bgTo = $("bgTo").value;
+      if (doc.settings.cursor) doc.settings.cursor.size = +$("curSize").value;
+      paint();
+    }
   });
 });
 $("aspect").addEventListener("change", () => {
   $("aspectCustomRow").style.display = $("aspect").value === "custom" ? "" : "none";
   if ($("aspect").value === "custom" && !$("aspectCustom").value) $("aspectCustom").focus();
 });
+$("zoomMode").addEventListener("change", async () => {
+  if (!doc || !proj) return;
+  const r = await post("/api/settings", { proj, zoomMode: $("zoomMode").value });
+  if (r && r.settings) applyDoc(r, true);
+  if (!(S.task && S.task.state === "running")) {
+    listSig = "";
+    await post("/api/autozoom", { proj });
+  }
+});
 
 // ---------------------------------------------------------------- 撤销
-async function undo() { if (doc && doc.canUndo) { const r = await post("/api/zoom/undo", { proj }); if (r) { applyDoc(r, true); } listSig = ""; } }
-async function redo() { if (doc && doc.canRedo) { const r = await post("/api/zoom/redo", { proj }); if (r) { applyDoc(r, true); } listSig = ""; } }
+async function undo() { if (doc && doc.canUndo) { const r = await post("/api/zoom/undo", { proj }); if (r) applyDoc(r, true); listSig = ""; } }
+async function redo() { if (doc && doc.canRedo) { const r = await post("/api/zoom/redo", { proj }); if (r) applyDoc(r, true); listSig = ""; } }
 $("btnUndo").onclick = undo;
 $("btnRedo").onclick = redo;
 
 // ---------------------------------------------------------------- 播放
 function togglePlay() {
   if (!doc) return;
-  if (player.paused) player.play().catch(() => {}); else player.pause();
+  if (player.paused) {
+    if (mode !== "render") {
+      const [ts, te] = trimBounds();
+      if (cur < ts - 0.02 || cur >= te - 0.04) seek(ts);
+    }
+    player.play().catch(() => {});
+  } else {
+    player.pause();
+  }
 }
 $("btnPlay").onclick = togglePlay;
 $("btnPrev").onclick = () => step(-1);
@@ -904,17 +1906,36 @@ function step(n) {
 
 player.onplay = () => { $("btnPlay").textContent = "❚❚"; };
 player.onpause = () => { $("btnPlay").textContent = "▶"; };
-player.ontimeupdate = () => { if (!scrubbing) { cur = player.currentTime; paint(); } };
+player.ontimeupdate = () => {
+  if (scrubbing) return;
+  cur = player.currentTime;
+  if (mode !== "render" && doc && !player.paused) {
+    const [, te] = trimBounds();
+    if (te < D() - 0.02 && cur >= te) {
+      player.pause(); cur = te; player.currentTime = te;
+    }
+  }
+  paint();
+};
 player.onended = () => { cur = D(); paint(); };
 
 let rafOn = true;
 function raf() {
-  if (!player.paused && !scrubbing) { cur = player.currentTime; paint(); }
+  if (!player.paused && !scrubbing) {
+    cur = player.currentTime;
+    if (mode !== "render" && doc) {
+      const [, te] = trimBounds();
+      if (te < D() - 0.02 && cur >= te) {
+        player.pause(); cur = te; player.currentTime = te;
+      }
+    }
+    paint();
+  }
   if (rafOn) requestAnimationFrame(raf);
 }
 requestAnimationFrame(raf);
 
-window.addEventListener("resize", () => { syncOverlay(); paint(); });
+window.addEventListener("resize", () => { if (mode === "edit") syncOverlay(); paint(); });
 
 document.addEventListener("keydown", (e) => {
   const tag = (e.target.tagName || "").toLowerCase();
@@ -927,6 +1948,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === " ") { e.preventDefault(); togglePlay(); }
   else if (e.key === "ArrowLeft") { e.preventDefault(); step(e.shiftKey ? -10 : -1); }
   else if (e.key === "ArrowRight") { e.preventDefault(); step(e.shiftKey ? 10 : 1); }
+  else if (e.key.toLowerCase() === "i" && doc) { e.preventDefault(); $("btnTrimIn").onclick(); }
+  else if (e.key.toLowerCase() === "o" && doc) { e.preventDefault(); $("btnTrimOut").onclick(); }
   else if (e.key === "Delete" || e.key === "Backspace") {
     const i = selSeg >= 0 ? selSeg : activeSeg(cur);
     if (i >= 0) { e.preventDefault(); $("btnDelSeg").onclick(); }
@@ -934,27 +1957,46 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---------------------------------------------------------------- 预览模式
-$("btnMode").onclick = () => {
+function switchMode(next) {
   const p = S.projects.find(x => x.name === projName);
-  if (!p || !p.hasRender) return;
-  mode = mode === "edit" ? "render" : "edit";
-  $("btnMode").textContent = mode === "edit" ? "预览：原始" : "预览：成片";
-  player.pause();
-  setVideoSrc(mode === "edit" ? editSrc(p) : renderSrc(p), cur);
-  paint();
-};
+  if (!p || next === mode) return;
+  if (next === "render" && !p.hasRender) return;
+  const prev = mode;
+  mode = next;
+  updateModeButtons();
+  if (prev === "render" || next === "render") {
+    player.pause();
+    setVideoSrc(next === "render" ? renderSrc(p) : editSrc(p), next === "render" ? 0 : cur);
+  } else {
+    paint();
+  }
+}
+$("btnModeLive").onclick = () => switchMode("live");
+$("btnModeEdit").onclick = () => switchMode("edit");
+$("btnModeRender").onclick = () => switchMode("render");
 
-// ---------------------------------------------------------------- 任务
+// ---------------------------------------------------------------- 任务与状态
 function setBusy(b) {
   $("btnZoom").disabled = b || !proj;
   $("btnRender").disabled = b || !proj;
+  $("btnOpenDir").disabled = !proj;
   $("btnRec").disabled = b && !(S.task && S.task.kind === "record");
+}
+
+function setLogText(full, summary, isErr) {
+  $("log").textContent = full;
+  $("logSummary").textContent = summary;
+  $("logSummary").classList.toggle("err", !!isErr);
 }
 
 function renderStatus() {
   const t = S.task;
   const running = !!(t && t.state === "running");
   const badge = $("badge"), btnRec = $("btnRec");
+  const hk = S.hotkey ? ` (${S.hotkey})` : "";
+  if (S.hotkey) {
+    $("hotkeyInfo").innerHTML = `全局启停快捷键：<kbd>${S.hotkey}</kbd><br>在任意软件窗口里按一下即可开始或停止录制`;
+  }
 
   if (running) {
     badge.className = "badge run";
@@ -964,36 +2006,54 @@ function renderStatus() {
       : `已运行 ${t.elapsed}s`;
     $("bar").style.width = (t.progress * 100).toFixed(1) + "%";
     if (t.kind === "record") {
-      btnRec.textContent = "■ 停止录制"; btnRec.className = "primary"; btnRec.disabled = false;
+      btnRec.innerHTML = `<span class="rec-dot recording-pulse"></span>停止录制${hk}`;
+      btnRec.className = "primary"; btnRec.disabled = false;
     } else {
-      btnRec.textContent = "● 开始录制"; btnRec.className = "danger"; btnRec.disabled = true;
+      btnRec.innerHTML = `<span class="rec-dot"></span>开始录制${hk}`;
+      btnRec.className = "danger"; btnRec.disabled = true;
     }
   } else {
     const err = t && t.state === "error" ? (t.error || "未知错误") : "";
     badge.className = "badge" + (err ? " err" : "");
     badge.textContent = !t ? "就绪" : (err ? "失败" : "完成");
     badge.title = err;
-    // 失败原因必须露在顶部状态栏，不能只躺在底部日志里（日志被滚动条埋掉时
-    // 用户看到的就是"点了录制、状态变失败、什么原因都没有"）。
     $("taskInfo").textContent = err ? "失败：" + err.split("\n")[0] : "";
     $("taskInfo").title = err;
     $("bar").style.width = t && t.state !== "error" ? "100%" : "0";
-    btnRec.textContent = "● 开始录制"; btnRec.className = "danger"; btnRec.disabled = false;
+    btnRec.innerHTML = `<span class="rec-dot"></span>开始录制${hk}`;
+    btnRec.className = "danger"; btnRec.disabled = false;
   }
   setBusy(running);
+
   if (t && t.state === "error") {
     const tail = t.logTail && t.logTail.length ? "\n" + t.logTail.join("\n") : "";
-    $("log").textContent = "[失败] " + (t.error || "任务失败") + tail;
+    const msg = "[失败] " + (t.error || "任务失败");
+    setLogText(msg + tail, msg.split("\n")[0], true);
   } else if (t && t.logTail && t.logTail.length) {
-    $("log").textContent = t.logTail.join("\n");
+    const last = t.logTail[t.logTail.length - 1];
+    setLogText(t.logTail.join("\n"), last, false);
   }
 
-  // 任务从 running 变成别的：autozoom 改了 zoom.json，要重新载入
   const stateKey = t ? t.kind + ":" + t.state : "";
   if (lastTaskState && lastTaskState !== stateKey && t && t.state !== "running") {
-    if (t.kind === "autozoom" || t.kind === "render") reloadAfterTask(t);
+    if (t.kind === "record" && t.state === "done") onRecordDone(t);
+    else if (t.kind === "autozoom" || t.kind === "render") reloadAfterTask(t);
   }
   lastTaskState = stateKey;
+}
+
+async function onRecordDone(t) {
+  listSig = "";
+  const raw = String(t.proj || "").replace(/\\/g, "/");
+  const name = raw.split("/").pop();
+  const p = S.projects.find(x => x.name === name) || S.projects[0];
+  if (!p) return;
+  await select(p);
+  if (lastAutoZoomed !== p.name) {
+    lastAutoZoomed = p.name;
+    toast("录制完成，正在自动计算智能跟焦…");
+    await post("/api/autozoom", { proj: `recordings/${p.name}` });
+  }
 }
 
 async function reloadAfterTask(t) {
@@ -1003,12 +2063,11 @@ async function reloadAfterTask(t) {
     const p = S.projects.find(x => x.name === projName);
     const wasMode = mode;
     if (p) { p.hasRender = true; p.renderStale = false; }
-    $("btnMode").disabled = false;
-    // 出片完成后如果正在看成片，直接换上新文件
+    updateModeButtons();
     if (wasMode === "render" && p) { setVideoSrc(renderSrc(p), cur); paint(); }
   }
   await loadDoc();
-  $("log").textContent = (doc ? "" : "") + (t.error || "完成：" + t.label);
+  toast(t.error || ("完成：" + t.label), !!t.error);
 }
 
 async function poll() {
@@ -1025,7 +2084,9 @@ async function poll() {
   setTimeout(poll, 800);
 }
 
-function toast(msg) { $("log").textContent = msg; }
+function toast(msg, isErr) {
+  setLogText(msg, msg.split("\n")[0], isErr);
+}
 
 async function post(path, body) {
   const r = await fetch(path, {
@@ -1034,21 +2095,86 @@ async function post(path, body) {
   });
   let j = {};
   try { j = await r.json(); } catch (e) {}
-  if (!r.ok) { toast("错误: " + (j.error || r.status)); return null; }
-  if (j && j.settings && j.zoom) applyDoc(j, false);   // 编辑类接口都返回完整状态
+  if (!r.ok) { toast("错误: " + (j.error || r.status), true); return null; }
+  if (j && j.settings && j.zoom) applyDoc(j, false);
   return j;
 }
 
-$("btnRec").onclick = async () => {
-  const t = S.task;
-  if (t && t.state === "running" && t.kind === "record") { await post("/api/record/stop"); return; }
+// ---------------------------------------------------------------- 录制偏好与倒计时
+function recPayload() {
   const dur = $("duration").value;
-  await post("/api/record/start", {
+  return {
     display: +$("display").value, fps: +$("fps").value,
     duration: dur ? +dur : null,
     systemDevice: $("audioSys").value || null,
-    micDevice: $("audioMic").value || null
-  });
+    micDevice: $("audioMic").value || null,
+    autoMinimize: $("recAutoMin").checked,
+  };
+}
+
+function syncRecPrefs() {
+  try {
+    localStorage.setItem("ss_countdown", $("recCountdown").checked ? "1" : "0");
+    localStorage.setItem("ss_automin", $("recAutoMin").checked ? "1" : "0");
+  } catch (e) {}
+  fetch("/api/record/prefs", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(recPayload()),
+  }).catch(() => {});
+}
+try {
+  if (localStorage.getItem("ss_countdown") === "0") $("recCountdown").checked = false;
+  if (localStorage.getItem("ss_automin") === "0") $("recAutoMin").checked = false;
+} catch (e) {}
+["display", "fps", "duration", "audioSys", "audioMic", "recCountdown", "recAutoMin"].forEach(id => {
+  $(id).addEventListener("change", syncRecPrefs);
+});
+
+function cancelCountdown() {
+  if (cdTimer) { clearInterval(cdTimer); cdTimer = null; }
+  $("countdownBox").classList.remove("on");
+}
+$("btnCancelCd").onclick = cancelCountdown;
+
+async function startRecordNow() {
+  const payload = recPayload();
+  if (payload.autoMinimize) {
+    await fetch("/api/window/minimize", { method: "POST" }).catch(() => {});
+    await new Promise(r => setTimeout(r, 260));
+  }
+  await post("/api/record/start", payload);
+}
+
+async function handleRecClick() {
+  const t = S.task;
+  if (t && t.state === "running" && t.kind === "record") { await post("/api/record/stop"); return; }
+  if (cdTimer) { cancelCountdown(); return; }
+  if ($("recCountdown").checked) {
+    let left = 3;
+    $("countdownNum").textContent = String(left);
+    $("countdownHint").textContent = $("recAutoMin").checked
+      ? `即将自动最小化并开始录制…（停止可按 ${S.hotkey || "热键"}）`
+      : "即将开始录制…";
+    $("countdownBox").classList.add("on");
+    cdTimer = setInterval(async () => {
+      left -= 1;
+      if (left > 0) {
+        $("countdownNum").textContent = String(left);
+      } else {
+        cancelCountdown();
+        await startRecordNow();
+      }
+    }, 1000);
+  } else {
+    await startRecordNow();
+  }
+}
+$("btnRec").onclick = handleRecClick;
+$("btnEmptyRec").onclick = handleRecClick;
+
+$("btnOpenDir").onclick = () => {
+  if (!projName) return;
+  openProjectDir({ name: projName });
 };
 
 $("btnZoom").onclick = async () => {
@@ -1067,7 +2193,6 @@ $("btnRender").onclick = async () => {
 };
 
 // ---------------------------------------------------------------- 音频设备
-// 设备枚举会起一个 ffmpeg（约 200ms），只在页面打开时问一次；缺失时静默降级为无音频。
 async function loadAudioDevices() {
   let j = {};
   try { j = await (await fetch("/api/audio/devices")).json(); } catch (e) { return; }
@@ -1084,8 +2209,9 @@ async function loadAudioDevices() {
     if (def && devices.includes(def)) sel.value = def;
   });
   if (!devices.length) {
-    $("log").textContent = "未发现录音设备：系统声音需要“立体声混音”或虚拟声卡，本次只录视频";
+    toast("未发现录音设备：系统声音需要“立体声混音”或虚拟声卡，本次只录视频");
   }
+  syncRecPrefs();
 }
 loadAudioDevices();
 

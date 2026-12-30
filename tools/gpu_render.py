@@ -38,6 +38,7 @@ import time
 import numpy as np
 
 import audio
+import autozoom
 import cursorfx
 import encoders
 import render as cpu            # 别名：本模块自己也导出了 render()，直接 import render 会被遮住
@@ -171,15 +172,13 @@ def viewport_rects(frames: list, start: int, n: int, src_w: int, src_h: int,
                    fit_w: float, fit_h: float) -> list[tuple]:
     """取 n 帧的整数裁剪框 (x, y, w, h)，宽高取偶数（nv12 的色度对齐要求）。
 
-    视口尺寸 = fit / scale（fit 来自取景比例，见 autozoom.fit_size），所以
-    viewport 的宽高比恒等于取景比例，与画布无关。钳制逻辑与 CPU 路径一致：
-    先按 scale 得到 viewport 尺寸，再把中心钳进画面，最后把整数化后的框往
-    画面内收，保证不越界。
+    支持每帧独立自定义视口 (vw, vh)，自动钳制在源画面内不越界。
     """
     out = []
     for k in range(n):
-        _t, cx, cy, scale = frames[min(start + k, len(frames) - 1)]
-        vw, vh = fit_w / scale, fit_h / scale
+        fr = frames[min(start + k, len(frames) - 1)]
+        cx, cy = fr[1], fr[2]
+        vw, vh = autozoom.frame_viewport(fr, fit_w, fit_h)
         cx = min(max(cx, vw / 2.0), src_w - vw / 2.0)
         cy = min(max(cy, vh / 2.0), src_h - vh / 2.0)
         w = max(2, int(round(vw)) & ~1)
@@ -229,6 +228,7 @@ def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
     cw, ch = geo["cw"], geo["ch"]
     tw, th, ox, oy = geo["content_w"], geo["content_h"], geo["ox"], geo["oy"]
     fit_w, fit_h = geo["fit_w"], geo["fit_h"]
+    pad = int(geo.get("pad", min(ox, oy)))
 
     rects = viewport_rects(frames, start, n, src_w, src_h, fit_w, fit_h)
     cxv = [float(r[0]) for r in rects]
@@ -236,12 +236,28 @@ def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
     cwv = [float(r[2]) for r in rects]
     chv = [float(r[3]) for r in rects]
 
+    # 逐帧内容框：遇到自定义比例段时用 libplacebo 动态 pos_* 无拉伸平滑变形
+    pos_rects = [autozoom.content_rect(cw, ch, r[2] / max(r[3], 1.0), pad) for r in rects]
+    same_pos = len(set(pos_rects)) == 1
+    if same_pos:
+        ptw, pth, pox, poy = pos_rects[0]
+        pos_expr = f":pos_x={pox}:pos_y={poy}:pos_w={ptw}:pos_h={pth}"
+        min_side = float(min(ptw, pth))
+    else:
+        pos_expr = (
+            f":pos_x='{chain([float(p[2]) for p in pos_rects])}'"
+            f":pos_y='{chain([float(p[3]) for p in pos_rects])}'"
+            f":pos_w='{chain([float(p[0]) for p in pos_rects])}'"
+            f":pos_h='{chain([float(p[1]) for p in pos_rects])}'"
+        )
+        min_side = float(min(min(p[0], p[1]) for p in pos_rects))
+
     # 圆角半径归一化到内容的短边，与 CPU 路径的「radius 像素」等价
-    rounding = max(0.0, min(0.5, radius / float(min(tw, th))))
+    rounding = max(0.0, min(0.5, radius / max(1.0, min_side)))
     lp = (f"libplacebo=w={cw}:h={ch}"
           f":crop_x='{chain(cxv)}':crop_y='{chain(cyv)}'"
           f":crop_w='{chain(cwv)}':crop_h='{chain(chv)}'"
-          f":pos_x={ox}:pos_y={oy}:pos_w={tw}:pos_h={th}"
+          f"{pos_expr}"
           f":corner_rounding={rounding:.5f}:fillcolor={bg_from}"
           f":extra_opts='upscaler=bilinear:downscaler=bilinear'"
           f":format=yuv420p")
@@ -294,7 +310,8 @@ def render(cfg: dict) -> int:
     sprite_path = None
     sprite_hw = (0, 0)
     if track:
-        sprite = cursorfx.make_cursor(cpu.CURSOR_BASE)
+        cbase = max(12, int(round(cpu.CURSOR_BASE * float(cfg.get("cursor_size", 1.0)))))
+        sprite = cursorfx.make_cursor(cbase)
         sprite_hw = sprite.size
         sprite_path = os.path.join(tmp, "cursor.rgba")
         with open(sprite_path, "wb") as f:
@@ -382,7 +399,8 @@ def render(cfg: dict) -> int:
         cmd = [ffmpeg, "-y", "-v", "error", "-i", video_only] + a_inputs
         cmd += ["-filter_complex", a_filter, "-map", "0:v:0", "-map", "[aout]",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", audio.AAC_BITRATE,
-                "-ar", str(audio.SAMPLE_RATE), "-ac", str(audio.CHANNELS), out]
+                "-ar", str(audio.SAMPLE_RATE), "-ac", str(audio.CHANNELS),
+                "-movflags", "+faststart", out]
         rc, err = _run(cmd)
         if rc != 0:
             print("GPU 管线 混音失败: " + (err.splitlines() or [""])[-1], file=sys.stderr)

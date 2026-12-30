@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 
 from PIL import Image, ImageDraw
@@ -109,6 +110,59 @@ def load_track(events_path: str, vt0: int, duration: float, fps: int,
     n = int(duration * fps)
     track = [sample_at(samples, i / fps) for i in range(n)]
     return track, clicks
+
+
+def smooth_track(track: list, fps: int = 60, tau: float = 0.028) -> list:
+    """零相位双向平滑：消除手部微抖，同时不引入相位滞后（点击时刻仍精准落点）。
+
+    只在同一段连续可见且无瞬移跳变（≤320px/帧）的区间内平滑，保留起止点不漂移。
+    """
+    n = len(track)
+    if n < 3 or tau <= 0:
+        return list(track)
+    dt = 1.0 / max(1, fps)
+    alpha = 1.0 - math.exp(-dt / tau)
+    out = list(track)
+
+    def _smooth_span(i0: int, i1: int) -> None:
+        if i1 - i0 < 3:
+            return
+        xs = [track[k][0] for k in range(i0, i1)]
+        ys = [track[k][1] for k in range(i0, i1)]
+        # 前向 + 后向双向 EMA = 零相位滤波，平滑且不滞后
+        fx, fy = xs[:], ys[:]
+        for k in range(1, len(xs)):
+            fx[k] = fx[k - 1] + (xs[k] - fx[k - 1]) * alpha
+            fy[k] = fy[k - 1] + (ys[k] - fy[k - 1]) * alpha
+        bx, by = fx[:], fy[:]
+        for k in range(len(xs) - 2, -1, -1):
+            bx[k] = bx[k + 1] + (fx[k] - bx[k + 1]) * alpha
+            by[k] = by[k + 1] + (fy[k] - by[k + 1]) * alpha
+        # 端帧锚定原值，防止边缘偏移
+        bx[0], by[0] = xs[0], ys[0]
+        bx[-1], by[-1] = xs[-1], ys[-1]
+        for idx, k in enumerate(range(i0, i1)):
+            out[k] = (bx[idx], by[idx], track[k][2])
+
+    start = None
+    for i in range(n):
+        c = track[i]
+        vis = bool(c and c[2])
+        if not vis:
+            if start is not None:
+                _smooth_span(start, i)
+                start = None
+            continue
+        if start is None:
+            start = i
+        else:
+            prev = track[i - 1]
+            if math.hypot(c[0] - prev[0], c[1] - prev[1]) > 320.0:
+                _smooth_span(start, i)
+                start = i
+    if start is not None:
+        _smooth_span(start, n)
+    return out
 
 
 def click_pulse(clicks, t: float, life: float = 0.32):

@@ -90,7 +90,7 @@ class ComposeCtx:
     def __init__(self, W, H, cw, ch, ox, oy, radius, bg, shadow, margin, sh_dy, mask):
         self.W, self.H = W, H
         self.cw, self.ch, self.ox, self.oy = cw, ch, ox, oy
-        self.r = max(1, radius)
+        self.r = max(1, min(radius, max(1, cw // 2 - 1), max(1, ch // 2 - 1)))
 
         baked = bg.copy()
         baked.alpha_composite(shadow, dest=(ox - margin, oy - margin + sh_dy))
@@ -193,12 +193,11 @@ def compose_fast(ctx: ComposeCtx, content) -> np.ndarray:
 
 def compose_legacy(src, zf, mask, cw, ch, ox, oy, bg, shadow, margin, sh_dy,
                    cur=None, pulses=(), fit=(None, None)):
-    _t, cx, cy, scale = zf
+    cx, cy, scale = zf[1], zf[2], zf[3]
     sw, sh = src.size
     fit_w = sw if fit[0] is None else fit[0]
     fit_h = sh if fit[1] is None else fit[1]
-    vw = fit_w / scale
-    vh = fit_h / scale
+    vw, vh = autozoom.frame_viewport(zf, fit_w, fit_h)
     cx = min(max(cx, vw / 2.0), sw - vw / 2.0)
     cy = min(max(cy, vh / 2.0), sh - vh / 2.0)
     box = (cx - vw / 2.0, cy - vh / 2.0, cx + vw / 2.0, cy + vh / 2.0)
@@ -235,19 +234,17 @@ def compose_legacy(src, zf, mask, cw, ch, ox, oy, bg, shadow, margin, sh_dy,
 
 
 def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses,
-                   fit=(None, None)) -> tuple:
+                   fit=(None, None), cursor_base: int = CURSOR_BASE) -> tuple:
     """返回 (RGB content_image, box)。用 RGB 而非 RGBA：解码省 25% 管道带宽，
     且圆角靠四角混合完成，不需要整图 alpha 通道。
 
-    `fit` 是取景比例下能塞进源画面的最大矩形（autozoom.fit_size），视口尺寸
-    = fit / scale。缺省等于源画面，即旧的"取景跟随录制"行为。
+    支持逐帧自定义视口宽高 (vw, vh)：画面按原比例裁剪并无拉伸缩放进 (cw, ch)。
     """
-    _t, cx, cy, scale = zf
+    cx, cy = zf[1], zf[2]
     sw, sh = src.size
     fit_w = sw if fit[0] is None else fit[0]
     fit_h = sh if fit[1] is None else fit[1]
-    vw = fit_w / scale
-    vh = fit_h / scale
+    vw, vh = autozoom.frame_viewport(zf, fit_w, fit_h)
     cx = min(max(cx, vw / 2.0), sw - vw / 2.0)
     cy = min(max(cy, vh / 2.0), sh - vh / 2.0)
     box = (cx - vw / 2.0, cy - vh / 2.0, cx + vw / 2.0, cy + vh / 2.0)
@@ -258,7 +255,7 @@ def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses,
         rx = (cur[0] - box[0]) / vw
         ry = (cur[1] - box[1]) / vh
         if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
-            cb = cursorfx.make_cursor(int(CURSOR_BASE * k_out))
+            cb = cursorfx.make_cursor(int(cursor_base * k_out))
             content.paste(cb, (int(rx * cw), int(ry * ch)), cb)
     for (px, py, k) in pulses:
         rx = (px - box[0]) / vw
@@ -387,6 +384,40 @@ def motion_blur_cfg(settings: dict) -> tuple[bool, float]:
     return bool(mb), 0.5
 
 
+def cursor_cfg(settings: dict) -> dict:
+    c = settings.get("cursor") or {}
+    if not isinstance(c, dict):
+        c = {}
+    try:
+        size = max(0.5, min(2.0, float(c.get("size", 1.0))))
+    except (TypeError, ValueError):
+        size = 1.0
+    return {
+        "visible": bool(c.get("visible", True)),
+        "size": size,
+        "smooth": bool(c.get("smooth", True)),
+        "clickPulse": bool(c.get("clickPulse", True)),
+    }
+
+
+def trim_range(settings: dict, total_frames: int) -> tuple[int, int]:
+    """settings.trim = {start, end}（秒）-> (start_frame, end_frame)。"""
+    tr = settings.get("trim") or {}
+    if not isinstance(tr, dict) or total_frames <= 0:
+        return 0, total_frames
+    try:
+        s_sec = max(0.0, float(tr.get("start") or 0.0))
+    except (TypeError, ValueError):
+        s_sec = 0.0
+    try:
+        e_sec = float(tr.get("end") or 0.0)
+    except (TypeError, ValueError):
+        e_sec = 0.0
+    sf = max(0, min(total_frames - 1, int(round(s_sec * FPS))))
+    ef = total_frames if e_sec <= 0 else max(sf + 1, min(total_frames, int(round(e_sec * FPS))))
+    return sf, ef
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("proj")
@@ -471,8 +502,21 @@ def main() -> int:
     if enc_name == "auto":
         enc_name = encoders.select(ffmpeg=a.ffmpeg, mode="render")
 
-    # 只有「从头渲染整片」才走分段并行；带 --start/--preview 的是子任务本身
-    if a.jobs > 1 and a.start == 0 and a.preview == 0 and not a.legacy:
+    # 裁剪范围：命令行 --start/--preview 优先；否则遵循 project.json settings.trim
+    total = len(frames)
+    if a.start == 0 and a.preview == 0:
+        trim_s, trim_e = trim_range(settings, total)
+        start = trim_s
+        limit = max(0, trim_e - trim_s)
+        is_trimmed = (trim_s > 0 or trim_e < total)
+    else:
+        start = max(0, min(a.start, max(0, total - 1)))
+        limit = a.preview if a.preview > 0 else total - start
+        limit = max(0, min(limit, total - start))
+        is_trimmed = False
+
+    # 只有「从头渲染整片且未裁剪」才走分段并行；带 --start/--preview 的是子任务本身
+    if a.jobs > 1 and a.start == 0 and a.preview == 0 and not a.legacy and not is_trimmed:
         if audio_tracks:
             # 每段都要重算 atrim/adelay，且 README 已实测并行在这台机器上无收益
             print("音频: 分段并行需要按段重算音频裁剪，且并行实测无收益，降级为单进程")
@@ -483,16 +527,25 @@ def main() -> int:
         else:
             return run_parallel(a, len(frames), out, enc_name)
 
+    cur_cfg = cursor_cfg(settings)
+    cursor_base = max(12, int(round(CURSOR_BASE * cur_cfg["size"])))
     track, clicks = [], []
-    if not a.no_cursor:
+    if not a.no_cursor and cur_cfg["visible"]:
         events = os.path.join(media, "events.bin")
         if os.path.exists(events):
             vt0 = rec.get("videoT0Us") or rec.get("captureStartUs") or 0
             dur = zoom["durationUs"] / 1e6
             track, clicks = cursorfx.load_track(
                 events, vt0, dur, FPS, (vs["x"], vs["y"]), src_w, src_h)
+            if cur_cfg["smooth"] and track:
+                track = cursorfx.smooth_track(track, fps=FPS)
+            if not cur_cfg["clickPulse"]:
+                clicks = []
             vis = sum(1 for c in track if c and c[2])
-            print(f"光标: {len(track)} 帧轨迹，{vis} 帧可见，点击 {len(clicks)} 次")
+            print(f"光标: {len(track)} 帧轨迹，{vis} 帧可见，点击 {len(clicks)} 次"
+                  f"（大小 {int(round(cur_cfg['size'] * 100))}%{'，平滑' if cur_cfg['smooth'] else ''}）")
+    elif not cur_cfg["visible"]:
+        print("光标: 已在设置中隐藏")
 
     mb_on, mb_strength = motion_blur_cfg(settings)
 
@@ -511,12 +564,13 @@ def main() -> int:
             rc = gpu_render.render({
                 "proj": a.proj, "out": out, "ffmpeg": a.ffmpeg, "video": video,
                 "enc_name": enc_name, "qp": a.qp, "frames": frames, "track": track,
-                "start": a.start, "preview": a.preview, "bg_from": bg_from,
+                "cursor_size": cur_cfg["size"],
+                "start": start, "preview": limit, "bg_from": bg_from,
                 "radius": radius, "audio_tracks": audio_tracks, "audio_cfg": audio_cfg,
                 "video_t0_us": rec.get("videoT0Us") or rec.get("captureStartUs") or 0,
                 "geo": {"src_w": src_w, "src_h": src_h, "cw": cw0, "ch": ch0,
                         "content_w": content_w, "content_h": content_h,
-                        "fit_w": fit_w, "fit_h": fit_h,
+                        "fit_w": fit_w, "fit_h": fit_h, "pad": pad,
                         "ox": ox, "oy": oy},
             })
             if rc != 2:
@@ -537,20 +591,16 @@ def main() -> int:
     shadow = make_shadow(mask, margin, max(12, radius * 2), 0.45)
     sh_dy = 24
 
-    # 分段渲染时用 -ss 定位到该段起点；accurate_seek 默认开启，按帧边界对齐
+    # 分段渲染或裁剪起点用 -ss 定位；accurate_seek 默认开启，按帧边界对齐
     dec_cmd = [a.ffmpeg, "-v", "error"]
-    if a.start > 0:
-        dec_cmd += ["-ss", f"{a.start / FPS:.6f}"]
+    if start > 0:
+        dec_cmd += ["-ss", f"{start / FPS:.6f}"]
     dec_cmd += ["-i", video, "-vf", f"fps={FPS}", "-f", "rawvideo",
                 "-pix_fmt", "rgb24", "-"]
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                            bufsize=content_w * 4 * 4, creationflags=_NO_WINDOW)
 
     frame_bytes = src_w * src_h * 3
-    total = len(frames)
-    start = max(0, min(a.start, max(0, total - 1)))
-    limit = a.preview if a.preview > 0 else total - start
-    limit = max(0, min(limit, total - start))
     written = 0
 
     # 音频：视频 rawvideo 固定是输入 0，音轨从输入 1 开始；两个 filter 图不能混用
@@ -573,7 +623,7 @@ def main() -> int:
                     "-ar", str(audio.SAMPLE_RATE), "-ac", str(audio.CHANNELS)]
     else:
         enc_cmd += ["-vf", "format=yuv420p"]
-    enc_cmd += ["-g", "120", out]
+    enc_cmd += ["-g", "120", "-movflags", "+faststart", out]
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                            bufsize=content_w * 4 * 4, creationflags=_NO_WINDOW)
 
@@ -589,27 +639,53 @@ def main() -> int:
     elif audio_tracks:
         print("音频: 音轨被静音或文件缺失，本次只出画面")
 
-    # 每个工作线程独占一份 ComposeCtx（含可复用输出 buffer），避免跨线程踩 buffer
+    # 每个工作线程独占 ComposeCtx 缓存：常态命中默认单份（零开销），
+    # 遇到自定义比例段变形时按 (fcw, fch, fox, foy) 复用并快速缩放阴影，不重跑高斯模糊。
     tls = threading.local()
 
-    def get_ctx():
-        c = getattr(tls, "ctx", None)
+    def get_ctx(fcw: int = content_w, fch: int = content_h,
+                fox: int = ox, foy: int = oy):
+        key = (fcw, fch, fox, foy)
+        cache = getattr(tls, "ctx_cache", None)
+        if cache is None:
+            cache = {}
+            tls.ctx_cache = cache
+        c = cache.get(key)
         if c is None:
-            c = ComposeCtx(cw0, ch0, content_w, content_h, ox, oy, radius,
-                           bg, shadow, margin, sh_dy, mask)
-            tls.ctx = c
+            if key == (content_w, content_h, ox, oy):
+                c = ComposeCtx(cw0, ch0, fcw, fch, fox, foy, radius,
+                               bg, shadow, margin, sh_dy, mask)
+            else:
+                rad = min(radius, max(1, fcw // 2 - 1), max(1, fch // 2 - 1))
+                m2 = make_round_mask(fcw, fch, rad)
+                sh2 = shadow.resize((fcw + 2 * margin, fch + 2 * margin), Image.BILINEAR)
+                c = ComposeCtx(cw0, ch0, fcw, fch, fox, foy, rad,
+                               bg, sh2, margin, sh_dy, m2)
+            if len(cache) >= 16:
+                # 保留默认 key，淘汰最早的变形过渡帧缓存
+                for old_k in list(cache.keys()):
+                    if old_k != (content_w, content_h, ox, oy):
+                        del cache[old_k]
+                        break
+            cache[key] = c
         return c
 
     tls_mb = threading.local()
 
-    def get_mb():
-        c = getattr(tls_mb, "mb", None)
+    def get_mb(fcw: int = content_w, fch: int = content_h):
+        mb_map = getattr(tls_mb, "mb_map", None)
+        if mb_map is None:
+            mb_map = {}
+            tls_mb.mb_map = mb_map
+        c = mb_map.get((fcw, fch))
         if c is None:
-            c = MotionBlur(content_w, content_h)
-            tls_mb.mb = c
+            if len(mb_map) >= 6:
+                mb_map.clear()
+            c = MotionBlur(fcw, fch)
+            mb_map[(fcw, fch)] = c
         return c
 
-    def mb_step(i):
+    def mb_step(i, fcw: int = content_w):
         """一帧的模糊位移（输出像素）。视口右移 → 内容左移，所以取负号。
 
         快门按 0.5 帧算，3 抽头摊开成 2 步，所以单步再除以 2。
@@ -617,10 +693,11 @@ def main() -> int:
         """
         if i <= 0:
             return 0.0, 0.0
-        _t1, cx1, cy1, sc1 = frames[min(i, len(frames) - 1)]
-        _t0, cx0, cy0, _sc0 = frames[max(0, i - 1)]
-        k = content_w / (fit_w / sc1) * 0.25 * mb_strength
-        dx, dy = -(cx1 - cx0) * k, -(cy1 - cy0) * k
+        f1 = frames[min(i, len(frames) - 1)]
+        f0 = frames[max(0, i - 1)]
+        vw1, _vh1 = autozoom.frame_viewport(f1, fit_w, fit_h)
+        k = fcw / max(vw1, 1.0) * 0.25 * mb_strength
+        dx, dy = -(f1[1] - f0[1]) * k, -(f1[2] - f0[2]) * k
         step = max(abs(dx), abs(dy))
         if step > 12.0:
             s = 12.0 / step
@@ -630,17 +707,21 @@ def main() -> int:
     def work_fast(i, buf):
         src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
         zf = frames[min(i, len(frames) - 1)]
+        vw, vh = autozoom.frame_viewport(zf, fit_w, fit_h)
+        if abs(vw / max(vh, 1.0) - fit_w / max(fit_h, 1.0)) > 1e-3:
+            fcw, fch, fox, foy = autozoom.content_rect(cw0, ch0, vw / max(vh, 1.0), pad)
+        else:
+            fcw, fch, fox, foy = content_w, content_h, ox, oy
         cur = track[i] if i < len(track) else (track[-1] if track else None)
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
-        content, _box = render_content(src, zf, content_w, content_h, cur, pulses,
-                                       (fit_w, fit_h))
+        content, _box = render_content(src, zf, fcw, fch, cur, pulses,
+                                       (fit_w, fit_h), cursor_base=cursor_base)
         if mb_on:
-            content = get_mb().apply(np.asarray(content), *mb_step(i))
-        return compose_fast(get_ctx(), content).tobytes()
+            content = get_mb(fcw, fch).apply(np.asarray(content), *mb_step(i, fcw))
+        return compose_fast(get_ctx(fcw, fch, fox, foy), content).tobytes()
 
     def work_legacy(i, buf):
         src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
-        _t, cx, cy, scale = frames[min(i, len(frames) - 1)]
         zf = frames[min(i, len(frames) - 1)]
         cur = track[i] if i < len(track) else (track[-1] if track else None)
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()

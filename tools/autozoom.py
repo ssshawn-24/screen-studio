@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
-"""autozoom —— 从光标事件流生成平滑的 viewport 轨迹。
+"""autozoom —— 从光标事件流生成平滑、有呼吸感的智能 viewport 轨迹。
 
-这是 Screen Studio 类产品的差异化核心：让人工智能"猜"出观众此刻该看哪里，
-并且把这个猜测做成**不像机器**的运动。
-
-**取景比例（aspect）与输出画布是两件事，必须分开**：
-  - 取景比例决定每一帧裁多大一块窗口（vw:vh）。`scale` 是相对「以该比例能塞进
-    源画面的最大矩形」（fit）的倍率：1× = 该比例下能看到的全部画面，2× = 再往里推一半。
-  - 输出画布（1920×1080 / 1080×1920 / …）由 render.py 的 `--canvas` 或
-    `settings.canvas` 决定，本文件完全不关心。同一份轨迹可以出横屏也可以出竖屏，
-    只是内容框在画布里留的边不同。
-  fit 的算法见 `fit_size()`：4:3 在 16:9 的源上会被高度限制住（1440×1080），
-  9:16 则被宽度限制（607×1080）。所以倍率上限由「视口短边不低于 MIN_VIEW_PX」
-  决定，而不是写死 16:9 那套数字。
-
-流水线（与 README §7 一致）：
-    1. 兴趣点提取   停留窗口（小范围 hover）/ 点击(click)
-    2. 段生成       时间聚类 -> 兴趣框并集 -> 居中 + scale
-    3. 抖动抑制     空间重叠合并 / 间隙桥接 / 最短段时长 / 迟滞
-    4. 临界阻尼弹簧 240Hz 积分，零过冲，再采样到输出帧率
-    5. 边界钳制     保证 viewport 不越出源图（否则露黑边）
-
-输出 zoom.json，供渲染器逐帧查表。
+核心设计（对标 Screen Studio 的智能相机）：
+  1. **三种跟焦模式**：
+     - `smart`（默认，智能点击跟随）：点击优先推近、长停顿柔和给焦、片头片尾
+       自动忽略杂项切窗/停录点击、远距离切点回全景过门、放大期启用死区柔和跟焦；
+     - `clicks`（仅点击缩放）：只在真实点击附近推近，平时稳守 1× 全景；
+     - `follow`（柔和全程跟焦）：全程轻度放大（~1.48×）并按宽死区丝滑跟着鼠标走，
+       点击时柔和推近一点。
+  2. **放大期死区 + 预判跟焦**：
+     离线渲染可以看到未来 +0.10s 的鼠标位置，在视口中央划出 ±22%–24% 的稳定死区：
+     鼠标在死区内微动时镜头纹丝不动；一旦移向边缘，镜头顺滑平移跟焦，把鼠标出画率
+     压到接近 0%。用户手动拖过的段（`manual=True`）严格锁定手调中心，不抢控制权。
+  3. **离开即松手 + 远距回全景呼吸感**：
+     点击后检测鼠标何时真正离开目标区，人走了就顺滑收尾不再傻盯空画面；
+     跨大半屏切换时不硬锁 2× 猛甩，改为拉回全景或弧线略退过门。
+  4. **取景比例（aspect）与输出画布完全解耦**：
+     倍率上限仍按视口短边 ≥ MIN_VIEW_PX 算，编辑器与 CPU/GPU 渲染共用同一套几何函数。
 
 用法:
     python tools/autozoom.py fixtures/p0-synthetic.ssproj
+    python tools/autozoom.py fixtures/p0-synthetic.ssproj --mode smart
     python tools/autozoom.py fixtures/p0-synthetic.ssproj --aspect 4:3
     python tools/autozoom.py fixtures/p0-synthetic.ssproj --selftest
 """
@@ -43,38 +39,62 @@ EV_HEADER = struct.Struct("<IHHqiiII")
 EV_REC = struct.Struct("<qb3xiiii4x")
 KIND_CURSOR, KIND_BUTTON, KIND_GAP = 1, 2, 3
 
+ZOOM_MODES = ("smart", "clicks", "follow")
+DEFAULT_MODE = "smart"
+
 # --- 取景比例与倍率（产品规则的唯一出处，UI/渲染都从这里取值）--------------
 MIN_ZOOM = 1.0
-MAX_ZOOM = 4.0            # 硬上限（相对 fit 的倍率），防止在 4K 源上做出 8× 马赛克
-MIN_VIEW_PX = 380         # 视口短边下限（源图像素）：再小的窗口放大后只剩糊字
-AUTO_MAX_ZOOM = 2.0       # 自动缩放的默认上限；手动拖拽可以到 max_scale_for()
+MAX_ZOOM = 8.0            # 手动硬上限：支持深度放大看清细小图标/文字（如 1080p 下可到 8×）
+MIN_VIEW_PX = 120         # 视口单边像素下限（手动自由拉框最低 120px，防止拉成极小点）
+AUTO_MAX_ZOOM = 2.0       # 自动缩放的默认上限；手动拖拽可到 max_scale_for()（最高 8×）
+CLICK_TARGET_ZOOM = 1.85  # 单次点击的舒适放大倍率（不盲目全顶死 2.0×）
+DWELL_TARGET_ZOOM = 1.55  # 纯长停顿（无点击）的柔和放大倍率
+FOLLOW_BASE_ZOOM = 1.48   # follow 模式的基础跟焦倍率
 
-# --- 兴趣点 ---------------------------------------------------------------
+# --- 兴趣点与噪声过滤 -----------------------------------------------------
 STAY_REL = 0.07           # 停留半径 = 源宽的 7%（1920 → 134px）
-DWELL_MIN_MS = 420        # 停留至少这么久才算兴趣点
+DWELL_MIN_MS = 420        # 兼容外部调用的基础停留阈值
+SMART_DWELL_MIN_MS = 1350 # smart 模式：无点击的纯停留须待够 1.35s 才单独起段
 DWELL_TRIM = 0.1          # 停顿框按 10/90 分位裁掉抖动尖峰
 SPEED_TRIM = 120.0        # 窗口两端速度超过此值的样本算"刚到/刚走"，不计入停顿框
-CLICK_CTX_W = 360         # 点击锚点的上下文框边长（源图像素）
-CLUSTER_GAP_MS = 400      # 兴趣点间隔小于此值（且位置相邻）则并成一段
-CLUSTER_DIST_REL = 0.14   # 相邻的判据：中心距 ≤ 源宽的 14%（= 2 倍停留半径）
+CLICK_CTX_W = 420         # 点击锚点的上下文框边长（源图像素，给足按钮/菜单留白）
+CLUSTER_GAP_MS = 450      # 兴趣点间隔小于此值（且位置相邻）则并成一段
+CLUSTER_DIST_REL = 0.16   # 相邻的判据：中心距 ≤ 源宽的 16%
 
-# --- 段 -------------------------------------------------------------------
-BOX_PAD_PX = 40           # 兴趣框外扩（固定部分）
-BOX_PAD_REL = 0.06        # 兴趣框外扩（按自身尺寸的比例）
-MERGE_MAX_GAP_MS = 6000   # 视口重叠的两段最远可以隔这么久还合并
-MERGE_OVERLAP = 0.55      # 视口重叠比例（按较小视口归一）超过此值视为同一处
-BRIDGE_GAP_MS = 2200      # 不合并但间隔小于此值：前段延长到后段，避免回弹到 1×
-ZOOM_ENTER = 1.12         # 迟滞：段倍率低于此值不值得缩放
-MIN_SEG_MS = 900          # 最短缩放段
-LEAD_S = 0.30             # 段前提前量：弹簧要有时间落位（3τ ≈ 0.27s）
-TAIL_S = 0.45             # 段后留白：人还在读，不要急着拉回全屏
-SPRING_K = 130.0          # 临界阻尼弹簧刚度
+# 片头/片尾杂项点击过滤（开始录制 / 切任务栏 / 点停止录制按钮）
+INTRO_IGNORE_S = 0.25     # 片头 0.25s 内且鼠标马上移走的点击视为开录残余
+OUTRO_IGNORE_S = 0.85     # 片尾最后 0.85s 的点击视为点停止按钮，让画面优雅回全景
+OUTRO_EDGE_S = 1.60       # 片尾 1.6s 内贴近顶部/底部边缘（任务栏/标题栏）的切窗点击
+
+# --- 段与节奏 -------------------------------------------------------------
+BOX_PAD_PX = 48           # 兴趣框外扩（固定部分）
+BOX_PAD_REL = 0.08        # 兴趣框外扩（按自身尺寸的比例）
+MERGE_MAX_GAP_MS = 2600   # 同一处多次操作允许合并的最大间隔（不再 6s 死锁）
+MERGE_OVERLAP = 0.60      # 视口重叠比例（按较小视口归一）超过此值视为同一处
+BRIDGE_GAP_MS = 1200      # 较近区域短间隙才桥接，避免远距离硬连锁死 2×
+BRIDGE_OVERLAP = 0.25     # 桥接要求视口有一定重叠（跨大半屏一律先回全景过门）
+ZOOM_ENTER = 1.15         # 迟滞：倍率太低不值得缩放
+MIN_SEG_MS = 750          # 最短缩放段（离开检测触发时允许优雅收尾，不再僵硬滞留）
+LEAD_S = 0.34             # 点击/兴趣点前提前量：镜头起势与鼠标抵达同步
+TAIL_DEFAULT_S = 0.45     # 鼠标未离开时的段后留白
+TAIL_AFTER_LEAVE_S = 0.14 # 鼠标明显移离目标后的快速收尾余量
+LEAVE_DIST_REL = 0.22     # 离开判据：鼠标离点击/兴趣框中心超过源宽 22%
+
+# --- 弹簧与死区跟焦 -------------------------------------------------------
+SPRING_K_POS = 115.0      # 位移弹簧刚度（跟手不拖尾，零过冲）
+SPRING_K_SCALE = 58.0     # 缩放弹簧刚度（更有电影缓入缓出呼吸感，零过冲）
+SPRING_K = SPRING_K_POS   # 兼容旧引用
 SIM_HZ = 240              # 积分频率
 MEDIAN_WIN = 5            # 速度中值滤波窗口，去瞬移尖峰
+LOOKAHEAD_S = 0.14        # 离线前瞻 140ms：相机预判鼠标走势，消除滞后感
+CURSOR_SMOOTH_TAU = 0.035 # 跟焦用光标低通滤波时间常数，滤除手抖
+DEADZONE_REL = 0.20       # 舒适死区半宽/半高（占视口比例，中央 40% 内纹丝不动）
+FOLLOW_DEADZONE_REL = 0.22
+ARC_PAN_DIST_REL = 0.40   # 相邻段直接切换且跨越 >40% fit 宽时注入弧线略退过门
 
 
 # --------------------------------------------------------------------------
-# 取景比例
+# 取景比例与模式
 # --------------------------------------------------------------------------
 
 
@@ -98,6 +118,19 @@ def parse_aspect(v) -> tuple[float, float]:
     return (aw, ah) if aw > 0 and ah > 0 else (0.0, 0.0)
 
 
+def normalize_mode(v) -> str:
+    s = str(v or "").strip().lower()
+    return s if s in ZOOM_MODES else DEFAULT_MODE
+
+
+def resolve_mode(proj: dict, override=None) -> str:
+    """跟焦模式：命令行 > project.json settings.zoom.mode > smart。"""
+    if override:
+        return normalize_mode(override)
+    settings = proj.get("settings") or {}
+    return normalize_mode((settings.get("zoom") or {}).get("mode"))
+
+
 def fit_size(src_w: float, src_h: float, aw: float, ah: float) -> tuple[float, float]:
     """以 (aw, ah) 比例能塞进源画面的最大矩形。无效比例 = 整屏（跟随录制）。"""
     src_w, src_h = float(src_w), float(src_h)
@@ -110,16 +143,40 @@ def fit_size(src_w: float, src_h: float, aw: float, ah: float) -> tuple[float, f
 
 
 def max_scale_for(fit_w: float, fit_h: float) -> float:
-    """倍率硬上限：视口短边不低于 MIN_VIEW_PX（这条规则与画面比例无关）。"""
+    """手动倍率上限：视口短边不低于 MIN_VIEW_PX（120px），最高 MAX_ZOOM（8×）。"""
     return max(MIN_ZOOM * 1.05, min(MAX_ZOOM, min(fit_w, fit_h) / MIN_VIEW_PX))
 
 
-def canvas_size(src_w: int, src_h: int, fit_w: float, fit_h: float) -> tuple[int, int]:
-    """没显式指定画布时给一个默认画布：短边沿用录制的短边，另一边按取景比例推。
+def seg_viewport(seg: dict, fit_w: float, fit_h: float,
+                 src_w: float, src_h: float) -> tuple[float, float]:
+    """返回单个缩放段的视口宽高 (vw, vh)。
 
-    取景 = 源比例时结果就是录制分辨率（与旧版一致）；取景 9:16 时得到 1080×1920，
-    而不是把竖屏内容硬塞进 1920×1080 里左右露背景。显式 canvas 永远优先。
+    若段自带自定义 vw/vh（用户独立拉过宽或高），直接用段内尺寸；
+    否则按全局取景比例 fit / scale 计算（向后兼容旧 zoom.json）。
     """
+    vw_raw, vh_raw = seg.get("vw"), seg.get("vh")
+    if vw_raw and vh_raw:
+        try:
+            vw = _clamp(float(vw_raw), float(MIN_VIEW_PX), float(src_w))
+            vh = _clamp(float(vh_raw), float(MIN_VIEW_PX), float(src_h))
+            return vw, vh
+        except (TypeError, ValueError):
+            pass
+    sc = max(float(seg.get("scale", 1.0)), 1e-6)
+    return _clamp(fit_w / sc, float(MIN_VIEW_PX), float(src_w)), _clamp(
+        fit_h / sc, float(MIN_VIEW_PX), float(src_h))
+
+
+def frame_viewport(fr, fit_w: float, fit_h: float) -> tuple[float, float]:
+    """从逐帧查表记录 [t, cx, cy, scale(, vw, vh)] 取该帧视口宽高。"""
+    if len(fr) >= 6 and fr[4] and fr[5]:
+        return float(fr[4]), float(fr[5])
+    sc = max(float(fr[3]), 1e-6)
+    return fit_w / sc, fit_h / sc
+
+
+def canvas_size(src_w: int, src_h: int, fit_w: float, fit_h: float) -> tuple[int, int]:
+    """没显式指定画布时给一个默认画布：短边沿用录制的短边，另一边按取景比例推。"""
     short = min(src_w, src_h)
     if fit_w >= fit_h:
         w, h = int(round(short * fit_w / fit_h)), short
@@ -129,12 +186,7 @@ def canvas_size(src_w: int, src_h: int, fit_w: float, fit_h: float) -> tuple[int
 
 
 def content_rect(cw: int, ch: int, aspect: float, pad: int) -> tuple[int, int, int, int]:
-    """内容区的 (w, h, ox, oy)：按**取景比例**居中排版，四周留 pad。
-
-    这里跟的是取景比例，不是画布比例，也不是录制分辨率：画布 1920×1080 +
-    取景 4:3 时，内容区就是 4:3（1440×1080），左右露背景。两条渲染路径与
-    编辑器共用这一份算法，避免三处各推一套。
-    """
+    """内容区的 (w, h, ox, oy)：按**取景比例**居中排版，四周留 pad。"""
     w = cw - 2 * pad
     h = int(round(w / aspect))
     if h > ch - 2 * pad:
@@ -228,89 +280,150 @@ def cursor_speeds(cursor) -> list[float]:
     return median_filter(speeds, MEDIAN_WIN)
 
 
+def _cursor_at(cursor, t: float) -> tuple[float, float] | None:
+    if not cursor:
+        return None
+    lo, hi = 0, len(cursor) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if cursor[mid][0] < t:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return cursor[0][1], cursor[0][2]
+    a, b = cursor[lo - 1], cursor[lo]
+    span = b[0] - a[0]
+    k = 0.0 if span <= 0 else _clamp((t - a[0]) / span, 0.0, 1.0)
+    return a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k
+
+
+def _cursor_leave_time(cursor, t_after: float, cx: float, cy: float,
+                       dist_px: float, max_wait: float = 0.9) -> float | None:
+    """找到 t_after 之后鼠标首次离开 (cx, cy) 超过 dist_px 的时刻。"""
+    if not cursor:
+        return None
+    lo, hi = 0, len(cursor)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if cursor[mid][0] < t_after:
+            lo = mid + 1
+        else:
+            hi = mid
+    t_end = t_after + max_wait
+    for i in range(lo, len(cursor)):
+        t, x, y = cursor[i]
+        if t > t_end:
+            break
+        if math.hypot(x - cx, y - cy) >= dist_px:
+            return t
+    return None
+
+
+def _filter_clicks(clicks, cursor, duration: float, src_w: float, src_h: float):
+    """过滤明显不是演示重点的片头/片尾杂项点击（如刚点开始录制、末尾切任务栏/点停止）。"""
+    if not clicks or duration <= 2.0:
+        return list(clicks)
+    out = []
+    leave_px = max(180.0, LEAVE_DIST_REL * src_w)
+    for (t, x, y) in clicks:
+        # 片尾 0.85s 内：绝大多数是点「停止录制」按钮
+        if duration - t <= OUTRO_IGNORE_S:
+            continue
+        # 片尾 1.6s 内贴近任务栏（底边 >93%）或顶栏（<6%）：通常是切回录屏软件准备停止
+        if duration - t <= OUTRO_EDGE_S and (y >= src_h * 0.93 or y <= src_h * 0.06):
+            continue
+        # 片头 0.25s 内且鼠标马上甩走：通常是刚点完「开始录制」按钮的残留点击
+        if t <= INTRO_IGNORE_S:
+            leave_t = _cursor_leave_time(cursor, t, x, y, leave_px, max_wait=0.45)
+            if leave_t is not None and (leave_t - t) < 0.38:
+                continue
+        out.append((t, x, y))
+    return out
+
+
 # --------------------------------------------------------------------------
 # 1. 兴趣点
 # --------------------------------------------------------------------------
 
 
-def extract_interest(cursor, clicks, src_w: float):
-    """光标 → 兴趣窗口列表。
-
-    判据是「**在一个小方框里待够久**」而不是单纯的低速：读字时手会以 200px/s
-    左右抖动，按速度阈值会被当成移动，按"停留半径"就稳定识别为一个兴趣点。
-    每个兴趣点带自己的时间窗与 bbox，后面的段直接由 bbox 并集算出，不再靠
-    "点的加权重心"猜中心——重心会被采样密度和远处的瞬移点带偏（旧版的
-    `center (884,270)` 就是这么来的）。
+def extract_interest(cursor, clicks, src_w: float,
+                     dwell_min_ms: float = DWELL_MIN_MS,
+                     include_dwells: bool = True,
+                     src_h: float | None = None):
+    """光标 + 点击 → 兴趣窗口列表。
 
     返回 [{"t0","t1","x","y","box":(x0,y0,x1,y1),"kind"}]
     """
     points = []
-    radius = max(60.0, STAY_REL * src_w)
-    speeds = cursor_speeds(cursor)
-    n = len(cursor)
-    i = 0
-    while i < n:
-        bx0 = bx1 = cursor[i][1]
-        by0 = by1 = cursor[i][2]
-        j = i
-        while j + 1 < n:
-            nx, ny = cursor[j + 1][1], cursor[j + 1][2]
-            if (max(bx1, nx) - min(bx0, nx) > radius
-                    or max(by1, ny) - min(by0, ny) > radius):
-                break
-            j += 1
-            bx0, bx1 = min(bx0, nx), max(bx1, nx)
-            by0, by1 = min(by0, ny), max(by1, ny)
-        # 窗口两端的高速样本是"刚到达 / 刚开始离开"的过渡，留在框里会把中心带偏
-        p0, p1 = i, j
-        while p0 < p1 and speeds[p0] > SPEED_TRIM:
-            p0 += 1
-        while p1 > p0 and speeds[p1] > SPEED_TRIM:
-            p1 -= 1
-        t0, t1 = cursor[p0][0], cursor[p1][0]
-        if (t1 - t0) * 1000.0 >= DWELL_MIN_MS:
-            seg = cursor[p0:p1 + 1]
-            xs = [p[1] for p in seg]
-            ys = [p[2] for p in seg]
-            x0, x1 = _q(xs, DWELL_TRIM), _q(xs, 1.0 - DWELL_TRIM)
-            y0, y1 = _q(ys, DWELL_TRIM), _q(ys, 1.0 - DWELL_TRIM)
-            points.append({"t0": t0, "t1": t1, "x": (x0 + x1) / 2,
-                           "y": (y0 + y1) / 2, "box": (x0, y0, x1, y1),
-                           "kind": "dwell"})
-        i = j + 1
+    if include_dwells and cursor:
+        radius = max(60.0, STAY_REL * src_w)
+        speeds = cursor_speeds(cursor)
+        n = len(cursor)
+        i = 0
+        while i < n:
+            bx0 = bx1 = cursor[i][1]
+            by0 = by1 = cursor[i][2]
+            j = i
+            while j + 1 < n:
+                nx, ny = cursor[j + 1][1], cursor[j + 1][2]
+                if (max(bx1, nx) - min(bx0, nx) > radius
+                        or max(by1, ny) - min(by0, ny) > radius):
+                    break
+                j += 1
+                bx0, bx1 = min(bx0, nx), max(bx0, nx)
+                by0, by1 = min(by0, ny), max(by0, ny)
+            p0, p1 = i, j
+            while p0 < p1 and speeds[p0] > SPEED_TRIM:
+                p0 += 1
+            while p1 > p0 and speeds[p1] > SPEED_TRIM:
+                p1 -= 1
+            t0, t1 = cursor[p0][0], cursor[p1][0]
+            if (t1 - t0) * 1000.0 >= dwell_min_ms:
+                seg = cursor[p0:p1 + 1]
+                xs = [p[1] for p in seg]
+                ys = [p[2] for p in seg]
+                x0, x1 = _q(xs, DWELL_TRIM), _q(xs, 1.0 - DWELL_TRIM)
+                y0, y1 = _q(ys, DWELL_TRIM), _q(ys, 1.0 - DWELL_TRIM)
+                points.append({"t0": t0, "t1": t1, "x": (x0 + x1) / 2,
+                               "y": (y0 + y1) / 2, "box": (x0, y0, x1, y1),
+                               "kind": "dwell"})
+            i = j + 1
 
-    # 点击：锚点权重最高，上下文框给足周围一小片，保证按钮/菜单落在画面里
     half = CLICK_CTX_W / 2.0
+    h_lim = src_h if src_h and src_h > 0 else src_w
     for (t, x, y) in clicks:
+        # 把点击上下文框钳在屏幕范围内，避免贴边点击凭空拉高 bbox 把合并倍率压崩
+        x0, x1 = max(0.0, x - half), min(src_w, x + half)
+        y0, y1 = max(0.0, y - half), min(h_lim, y + half)
         points.append({"t0": t, "t1": t, "x": x, "y": y,
-                       "box": (x - half, y - half, x + half, y + half),
+                       "box": (x0, y0, x1, y1),
                        "kind": "click"})
     points.sort(key=lambda p: p["t0"])
     return points
 
 
 # --------------------------------------------------------------------------
-# 2+3. 段生成与抖动抑制
+# 2+3. 段生成与智能节奏控制
 # --------------------------------------------------------------------------
 
 
 def _seg_from_box(box, t0: float, t1: float, src_w, src_h, fit_w, fit_h,
-                  max_scale: float, hits: int = 1) -> dict:
-    """兴趣框 -> 一个缩放段：中心取框中心，倍率取"框刚好塞满视口"。"""
+                  max_scale: float, hits: int = 1, has_click: bool = True) -> dict:
+    """兴趣框 -> 一个缩放段：点击段用舒适强倍率，纯停留段用更柔和的倍率。"""
     bx0, by0, bx1, by1 = box
     bw0, bh0 = bx1 - bx0, by1 - by0
     bw = bw0 + 2.0 * (BOX_PAD_PX + bw0 * BOX_PAD_REL)
     bh = bh0 + 2.0 * (BOX_PAD_PX + bh0 * BOX_PAD_REL)
+    cap = min(max_scale, CLICK_TARGET_ZOOM if has_click else DWELL_TARGET_ZOOM)
     scale = _clamp(min(fit_w / max(bw, 1.0), fit_h / max(bh, 1.0)),
-                   MIN_ZOOM, max_scale)
-    # 段中心必须让 viewport 留在源图内：否则弹簧从第一帧起就朝画面外加速，
-    # 前几百毫秒的轨迹全是钳制后的贴边状态。编辑器拖拽也走同一套钳制。
+                   MIN_ZOOM, max(MIN_ZOOM, cap))
     half_w = fit_w / (2.0 * scale)
     half_h = fit_h / (2.0 * scale)
     cx = _clamp((bx0 + bx1) / 2.0, half_w, src_w - half_w)
     cy = _clamp((by0 + by1) / 2.0, half_h, src_h - half_h)
     return {"t0": t0, "t1": t1, "cx": cx, "cy": cy, "scale": scale,
-            "box": [bx0, by0, bx1, by1], "hits": hits}
+            "box": [bx0, by0, bx1, by1], "hits": hits, "hasClick": has_click}
 
 
 def _vport(s: dict, fit_w: float, fit_h: float) -> tuple:
@@ -331,15 +444,77 @@ def _overlap_ratio(a: dict, b: dict, fit_w: float, fit_h: float) -> float:
     return inter / small if small > 0 else 0.0
 
 
+def _build_follow_segments(clicks, cursor, duration: float, src_w: float, src_h: float,
+                           fit_w: float, fit_h: float, max_scale: float) -> list[dict]:
+    """柔和全程跟焦模式：整体轻度放大配合死区丝滑跟焦，点击处略微再推近一点。"""
+    if duration <= 0.1:
+        return []
+    base_scale = _clamp(FOLLOW_BASE_ZOOM, MIN_ZOOM, max_scale)
+    click_scale = _clamp(CLICK_TARGET_ZOOM, base_scale, max_scale)
+    p0 = _cursor_at(cursor, min(0.2, duration / 2)) if cursor else None
+    init_x, init_y = p0 if p0 else (src_w / 2.0, src_h / 2.0)
+
+    # 先按点击建局部加强段，再把空隙用基础跟焦段填满（片尾最后 0.6s 平滑退回全景）
+    outro_t = max(0.0, duration - 0.65) if duration > 3.0 else duration
+    half_c = CLICK_CTX_W / 2.0
+    click_segs = []
+    for (ct, cx, cy) in clicks:
+        if ct > outro_t:
+            continue
+        t0 = max(0.0, ct - LEAD_S)
+        leave_t = _cursor_leave_time(cursor, ct, cx, cy, max(160.0, LEAVE_DIST_REL * src_w), 1.2)
+        t1 = min(outro_t, (leave_t + TAIL_AFTER_LEAVE_S) if leave_t else (ct + 1.1))
+        t1 = max(t1, min(outro_t, t0 + MIN_SEG_MS / 1000.0))
+        box = (cx - half_c, cy - half_c, cx + half_c, cy + half_c)
+        s = _seg_from_box(box, round(t0, 3), round(t1, 3), src_w, src_h, fit_w, fit_h,
+                          click_scale, hits=1, has_click=True)
+        if click_segs and s["t0"] <= click_segs[-1]["t1"] + 0.3:
+            prev = click_segs[-1]
+            if math.hypot(s["cx"] - prev["cx"], s["cy"] - prev["cy"]) <= 0.25 * src_w:
+                prev["t1"] = max(prev["t1"], s["t1"])
+                prev["hits"] += 1
+                continue
+            mid = round((prev["t1"] + s["t0"]) / 2.0, 3)
+            prev["t1"], s["t0"] = mid, mid
+        click_segs.append(s)
+
+    segs = []
+    cur_t = 0.0
+    for cs in click_segs:
+        if cs["t0"] - cur_t >= 0.25:
+            pos = _cursor_at(cursor, (cur_t + cs["t0"]) / 2.0) or (init_x, init_y)
+            hw, hh = fit_w / (2.0 * base_scale), fit_h / (2.0 * base_scale)
+            segs.append({
+                "t0": round(cur_t, 3), "t1": round(cs["t0"], 3),
+                "cx": round(_clamp(pos[0], hw, src_w - hw), 2),
+                "cy": round(_clamp(pos[1], hh, src_h - hh), 2),
+                "scale": round(base_scale, 4),
+                "box": [round(pos[0]), round(pos[1]), round(pos[0]), round(pos[1])],
+                "hits": 1, "hasClick": False,
+            })
+        segs.append(cs)
+        cur_t = cs["t1"]
+    if outro_t - cur_t >= 0.25:
+        pos = _cursor_at(cursor, (cur_t + outro_t) / 2.0) or (init_x, init_y)
+        hw, hh = fit_w / (2.0 * base_scale), fit_h / (2.0 * base_scale)
+        segs.append({
+            "t0": round(cur_t, 3), "t1": round(outro_t, 3),
+            "cx": round(_clamp(pos[0], hw, src_w - hw), 2),
+            "cy": round(_clamp(pos[1], hh, src_h - hh), 2),
+            "scale": round(base_scale, 4),
+            "box": [round(pos[0]), round(pos[1]), round(pos[0]), round(pos[1])],
+            "hits": 1, "hasClick": False,
+        })
+    return segs
+
+
 def build_segments(points, duration, src_w, src_h, fit_w, fit_h,
-                   max_scale: float) -> list[dict]:
+                   max_scale: float, cursor=None, mode: str = DEFAULT_MODE) -> list[dict]:
     if not points:
         return []
 
-    # 2. 时间聚类：既要挨得近，也要**在屏幕上挨得近**。只看时间会把
-    #    "左上角看一眼 → 右侧停 7 秒 → 右下角看一眼"串成一段，框横跨整屏、
-    #    倍率被压到 1.0 然后整段丢弃（旧版就是这么丢掉实拍里所有缩放的）。
-    cluster_dist = max(120.0, CLUSTER_DIST_REL * src_w)
+    # 2. 时空联合聚类：时间相近且屏幕上相近的兴趣点并成一段
+    cluster_dist = max(130.0, CLUSTER_DIST_REL * src_w)
     clusters = []
     cur = [points[0]]
     for p in points[1:]:
@@ -356,107 +531,234 @@ def build_segments(points, duration, src_w, src_h, fit_w, fit_h,
 
     segs = []
     for cl in clusters:
+        has_click = any(p["kind"] == "click" for p in cl)
         box = (min(p["box"][0] for p in cl), min(p["box"][1] for p in cl),
                max(p["box"][2] for p in cl), max(p["box"][3] for p in cl))
         segs.append(_seg_from_box(box, cl[0]["t0"], max(p["t1"] for p in cl),
                                   src_w, src_h, fit_w, fit_h, max_scale,
-                                  hits=len(cl)))
+                                  hits=len(cl), has_click=has_click))
 
-    # 3a. 空间合并：视口重叠且间隔不大 -> 同一处，并成一段（重新按并集算倍率）
+    # 3a. 空间合并：只有真正挨得很近（中心距 ≤ 18% 源宽且视口高重叠）才合并；
+    #     倍率门槛锚定目标倍率（防止多轮级联衰减把 1.85× 点击稀释成 1.2× 大框）。
+    merge_dist = max(140.0, 0.18 * src_w)
     for _ in range(4):
         changed = False
         out = []
         for s in segs:
             if (out and (s["t0"] - out[-1]["t1"]) * 1000.0 <= MERGE_MAX_GAP_MS
+                    and math.hypot(s["cx"] - out[-1]["cx"], s["cy"] - out[-1]["cy"]) <= merge_dist
                     and _overlap_ratio(out[-1], s, fit_w, fit_h) >= MERGE_OVERLAP):
                 m = out[-1]
+                has_click = bool(m.get("hasClick") or s.get("hasClick"))
                 box = (min(m["box"][0], s["box"][0]), min(m["box"][1], s["box"][1]),
                        max(m["box"][2], s["box"][2]), max(m["box"][3], s["box"][3]))
-                out[-1] = _seg_from_box(box, m["t0"], max(m["t1"], s["t1"]),
-                                        src_w, src_h, fit_w, fit_h, max_scale,
-                                        hits=m["hits"] + s["hits"])
-                changed = True
+                cand = _seg_from_box(box, m["t0"], max(m["t1"], s["t1"]),
+                                     src_w, src_h, fit_w, fit_h, max_scale,
+                                     hits=m["hits"] + s["hits"],
+                                     has_click=has_click)
+                target_ref = min(max_scale, CLICK_TARGET_ZOOM if has_click else DWELL_TARGET_ZOOM)
+                min_keep = max(ZOOM_ENTER, target_ref * 0.85)
+                if cand["scale"] >= min_keep:
+                    out[-1] = cand
+                    changed = True
+                else:
+                    out.append(s)
             else:
                 out.append(s)
         segs = out
         if not changed:
             break
 
-    # 3b. 迟滞：倍率太低的段不值得缩放（拉一下又回去比不动更晃）
+    # 3b. 迟滞：倍率太低的段不值得缩放
     segs = [s for s in segs if s["scale"] >= ZOOM_ENTER]
 
-    # 3c. 最短段 + 前后留白（提前量让弹簧在兴趣点开始前就落位）
+    # 3c. 动态留白与离开检测：点击前提前起势；鼠标明显离开目标区就提前松手，
+    #     不再死撑着盯空画面导致鼠标飞出视野。
+    leave_px = max(180.0, LEAVE_DIST_REL * src_w)
     for s in segs:
-        span = (s["t1"] - s["t0"]) * 1000.0
-        if span < MIN_SEG_MS:
-            mid = (s["t0"] + s["t1"]) / 2.0
-            half = MIN_SEG_MS / 2000.0
-            s["t0"], s["t1"] = mid - half, mid + half
-        s["t0"] = max(0.0, s["t0"] - LEAD_S)
-        s["t1"] = min(duration, s["t1"] + TAIL_S)
-        s["t0"] = round(s["t0"], 3)
-        s["t1"] = round(s["t1"], 3)
+        raw_t0, raw_t1 = s["t0"], s["t1"]
+        t0 = max(0.0, raw_t0 - LEAD_S)
+        leave_t = _cursor_leave_time(cursor, raw_t1, s["cx"], s["cy"],
+                                     leave_px, max_wait=TAIL_DEFAULT_S + 0.5)
+        if leave_t is not None:
+            # 鼠标在留白窗口内离开：在离开后立刻顺滑收尾
+            t1 = min(duration, leave_t + TAIL_AFTER_LEAVE_S)
+            # 至少保留一点观看时间，避免眨眼级闪烁
+            min_end = min(duration, raw_t0 + MIN_SEG_MS / 1000.0 - LEAD_S * 0.5)
+            t1 = max(t1, min(min_end, leave_t + 0.25))
+        else:
+            t1 = min(duration, raw_t1 + TAIL_DEFAULT_S)
+            if (t1 - t0) * 1000.0 < MIN_SEG_MS:
+                t1 = min(duration, t0 + MIN_SEG_MS / 1000.0)
+        s["t0"] = round(t0, 3)
+        s["t1"] = round(max(t0 + 0.25, t1), 3)
         s["cx"] = round(s["cx"], 2)
         s["cy"] = round(s["cy"], 2)
         s["scale"] = round(s["scale"], 4)
 
-    # 3d. 间隔桥接：两段看得是同一片区域、又只隔一小会儿，就让前段一直撑到
-    #     后段开始，中间不做"缩回全屏再推近"——那是最显机器的呼吸感。
-    #     隔着大半屏的两段不桥接：那不是同一处，该老老实实拉回全屏再推。
+    # 3d. 智能间隔桥接：只有两段视野明显重叠、中心挨得近、且间隔很短才桥接；
+    #     跨大半屏的两段留出空隙，让相机顺滑拉回全景看清上下文再落焦。
     for a, b in zip(segs, segs[1:]):
         gap = (b["t0"] - a["t1"]) * 1000.0
-        if 0.0 <= gap <= BRIDGE_GAP_MS and _overlap_ratio(a, b, fit_w, fit_h) >= 0.12:
+        dist = math.hypot(b["cx"] - a["cx"], b["cy"] - a["cy"])
+        if (0.0 <= gap <= BRIDGE_GAP_MS
+                and _overlap_ratio(a, b, fit_w, fit_h) >= BRIDGE_OVERLAP
+                and dist <= 0.35 * fit_w):
             a["t1"] = b["t0"]
 
-    # 3e. 段之间不许重叠（拓展最短段后可能顶到一起），重叠处取中点切分
+    # 3e. 段之间不许重叠；若两段挨得很近但相距甚远，留一点呼吸间隙便于过门
     for a, b in zip(segs, segs[1:]):
         if a["t1"] > b["t0"]:
-            mid = (a["t1"] + b["t0"]) / 2.0
-            a["t1"], b["t0"] = round(mid, 3), round(mid, 3)
+            mid = round((a["t1"] + b["t0"]) / 2.0, 3)
+            a["t1"], b["t0"] = mid, mid
     return segs
 
 
 # --------------------------------------------------------------------------
-# 4. 弹簧平滑
+# 4. 死区跟焦 + 弧线过门 + 双刚度临界阻尼弹簧
 # --------------------------------------------------------------------------
 
 
-def spring_track(segments, duration, out_w, out_h, fit_w=None, fit_h=None):
-    """在 SIM_HZ 上积分，返回 240Hz 的 [(cx, cy, scale)]。
+def spring_track(segments, duration, out_w, out_h, fit_w=None, fit_h=None,
+                 cursor=None, mode: str = DEFAULT_MODE):
+    """在 SIM_HZ 上积分，返回 240Hz 的 [(cx, cy, scale, vw, vh)]。
 
-    fit_w/fit_h 是"取景比例下能塞进源画面的最大矩形"（见 fit_size）。缺省等于
-    源画面，即取景比例跟随录制——此时行为与旧版完全一致。
+    四维临界阻尼弹簧 `(cx, cy, sx, sy)`（`sx = fit_w / vw, sy = fit_h / vh`）：
+      - 全局比例段 `sx == sy == scale`，运动过程中比例严格零漂移；
+      - 单段自定义了独立 `vw`/`vh` 时，宽高各自零过冲平滑变形，绝不拉伸画面；
+      - 非手动缩放段内开启「舒适死区 + 140ms 预判」跟焦；手动段严格锁定人工构图；
+      - 相邻段直接切换且跨越大半屏时，自动在过渡点注入柔和的弧线略退呼吸感。
     """
     fit_w = float(out_w if fit_w is None else fit_w)
     fit_h = float(out_h if fit_h is None else fit_h)
+    mode = normalize_mode(mode)
     n = int(duration * SIM_HZ) + 1
     if n <= 0:
         return []
-    c = 2.0 * math.sqrt(SPRING_K)
-    dt = 1.0 / SIM_HZ
 
-    # 目标视口：段内指向段中心，段外回到"该比例的全画面"
-    targets = [(out_w / 2.0, out_h / 2.0, MIN_ZOOM)] * n
+    dt = 1.0 / SIM_HZ
+    c_pos = 2.0 * math.sqrt(SPRING_K_POS)
+    c_sc = 2.0 * math.sqrt(SPRING_K_SCALE)
+
+    # 预先解析每段的 (tsx, tsy, vw, vh)
+    seg_dims = []
     for s in segments:
+        vw, vh = seg_viewport(s, fit_w, fit_h, out_w, out_h)
+        tsx = fit_w / max(vw, 1.0)
+        tsy = fit_h / max(vh, 1.0)
+        seg_dims.append((tsx, tsy, vw, vh))
+
+    # 每个 240Hz 步对应的段索引（-1 = 全景）
+    seg_idx = [-1] * n
+    for si, s in enumerate(segments):
         i0 = max(0, int(s["t0"] * SIM_HZ))
         i1 = min(n, int(s["t1"] * SIM_HZ) + 1)
         for i in range(i0, i1):
-            targets[i] = (s["cx"], s["cy"], s["scale"])
+            seg_idx[i] = si
+
+    # 预计算相邻段远距直切时的“弧线略退过门”缩放因子（0.68..1.0）
+    arc_mul = [1.0] * n
+    for si, (a, b) in enumerate(zip(segments, segments[1:])):
+        if b["t0"] - a["t1"] <= 0.12:
+            dist = math.hypot(b["cx"] - a["cx"], b["cy"] - a["cy"])
+            if dist >= ARC_PAN_DIST_REL * fit_w:
+                mid_i = int(round(((a["t1"] + b["t0"]) / 2.0) * SIM_HZ))
+                half_w_i = int(round(0.22 * SIM_HZ))
+                sc_a = math.sqrt(seg_dims[si][0] * seg_dims[si][1])
+                sc_b = math.sqrt(seg_dims[si + 1][0] * seg_dims[si + 1][1])
+                dip_sc = max(1.15, min(sc_a, sc_b) * 0.68)
+                for i in range(max(0, mid_i - half_w_i), min(n, mid_i + half_w_i + 1)):
+                    u = abs(i - mid_i) / max(1, half_w_i)
+                    blend = 0.5 * (1.0 + math.cos(math.pi * u))
+                    base_sc = sc_a if i <= mid_i else sc_b
+                    if base_sc > dip_sc:
+                        mul = (base_sc - (base_sc - dip_sc) * blend) / base_sc
+                        arc_mul[i] = min(arc_mul[i], mul)
+
+    # 构造带死区跟焦的目标轨迹（O(N) 扫描 cursor）
+    dz_rel = FOLLOW_DEADZONE_REL if mode == "follow" else DEADZONE_REL
+    alpha = 1.0 - math.exp(-dt / CURSOR_SMOOTH_TAU)
+    has_cur = bool(cursor)
+    ci = 0
+    sm_x = cursor[0][1] if has_cur else out_w / 2.0
+    sm_y = cursor[0][2] if has_cur else out_h / 2.0
+
+    min_sx = fit_w / float(out_w)
+    min_sy = fit_h / float(out_h)
+
+    targets = []
+    prev_si = -2
+    fx, fy = out_w / 2.0, out_h / 2.0
+    for i in range(n):
+        t = i * dt
+        if has_cur:
+            t_look = min(duration, t + LOOKAHEAD_S)
+            while ci + 1 < len(cursor) and cursor[ci + 1][0] <= t_look:
+                ci += 1
+            if ci + 1 < len(cursor):
+                t0c, x0c, y0c = cursor[ci]
+                t1c, x1c, y1c = cursor[ci + 1]
+                k = 0.0 if t1c <= t0c else _clamp((t_look - t0c) / (t1c - t0c), 0.0, 1.0)
+                rx, ry = x0c + (x1c - x0c) * k, y0c + (y1c - y0c) * k
+            else:
+                rx, ry = cursor[ci][1], cursor[ci][2]
+            sm_x += (rx - sm_x) * alpha
+            sm_y += (ry - sm_y) * alpha
+
+        si = seg_idx[i]
+        if si < 0:
+            tx, ty, tsx, tsy = out_w / 2.0, out_h / 2.0, MIN_ZOOM, MIN_ZOOM
+        else:
+            s = segments[si]
+            tsx, tsy, _, _ = seg_dims[si]
+            if arc_mul[i] < 1.0:
+                tsx = max(min_sx, tsx * arc_mul[i])
+                tsy = max(min_sy, tsy * arc_mul[i])
+            vw_t = _clamp(fit_w / max(tsx, 1e-6), float(MIN_VIEW_PX), float(out_w))
+            vh_t = _clamp(fit_h / max(tsy, 1e-6), float(MIN_VIEW_PX), float(out_h))
+            if has_cur and not s.get("manual") and max(tsx, tsy) > 1.05:
+                if si != prev_si:
+                    if prev_si < 0 or mode != "follow":
+                        fx, fy = s["cx"], s["cy"]
+                dz_x, dz_y = vw_t * dz_rel, vh_t * dz_rel
+                if sm_x - fx > dz_x:
+                    fx = sm_x - dz_x
+                elif sm_x - fx < -dz_x:
+                    fx = sm_x + dz_x
+                if sm_y - fy > dz_y:
+                    fy = sm_y - dz_y
+                elif sm_y - fy < -dz_y:
+                    fy = sm_y + dz_y
+                fx = _clamp(fx, vw_t / 2.0, out_w - vw_t / 2.0)
+                fy = _clamp(fy, vh_t / 2.0, out_h - vh_t / 2.0)
+                tx, ty = fx, fy
+            else:
+                tx, ty = s["cx"], s["cy"]
+                fx, fy = tx, ty
+        prev_si = si
+        targets.append((tx, ty, tsx, tsy))
 
     x = list(targets[0])
-    v = [0.0, 0.0, 0.0]
+    v = [0.0, 0.0, 0.0, 0.0]
     track = []
     for tg in targets:
-        for k in range(3):
-            a = SPRING_K * (tg[k] - x[k]) - c * v[k]
+        for k in (0, 1):
+            a = SPRING_K_POS * (tg[k] - x[k]) - c_pos * v[k]
             v[k] += a * dt
             x[k] += v[k] * dt
-        # 5. 边界钳制：viewport 不得越出源图
-        vw = fit_w / max(x[2], 1e-6)
-        vh = fit_h / max(x[2], 1e-6)
-        cx = min(max(x[0], vw / 2.0), out_w - vw / 2.0)
-        cy = min(max(x[1], vh / 2.0), out_h - vh / 2.0)
-        track.append((cx, cy, max(x[2], 1e-6)))
+        for k in (2, 3):
+            ak = SPRING_K_SCALE * (tg[k] - x[k]) - c_sc * v[k]
+            v[k] += ak * dt
+            x[k] += v[k] * dt
+
+        sx = max(x[2], min_sx)
+        sy = max(x[3], min_sy)
+        vw = _clamp(fit_w / sx, float(MIN_VIEW_PX), float(out_w))
+        vh = _clamp(fit_h / sy, float(MIN_VIEW_PX), float(out_h))
+        sc = max(MIN_ZOOM, math.sqrt((fit_w / vw) * (fit_h / vh)))
+        cx = _clamp(x[0], vw / 2.0, out_w - vw / 2.0)
+        cy = _clamp(x[1], vh / 2.0, out_h - vh / 2.0)
+        track.append((cx, cy, sc, vw, vh))
     return track
 
 
@@ -466,8 +768,14 @@ def sample_track(track, duration, fps):
     for i in range(n):
         t = i / fps
         idx = min(len(track) - 1, max(0, int(round(t * SIM_HZ))))
-        cx, cy, sc = track[idx]
-        frames.append([round(t, 4), round(cx, 2), round(cy, 2), round(sc, 4)])
+        item = track[idx]
+        if len(item) >= 5:
+            cx, cy, sc, vw, vh = item
+            frames.append([round(t, 4), round(cx, 2), round(cy, 2),
+                           round(sc, 4), round(vw, 2), round(vh, 2)])
+        else:
+            cx, cy, sc = item
+            frames.append([round(t, 4), round(cx, 2), round(cy, 2), round(sc, 4)])
     return frames
 
 
@@ -477,17 +785,12 @@ def sample_track(track, duration, fps):
 
 
 def focus_metrics(frames, cursor, dwells, fit_w, fit_h, settle_s: float = 0.30) -> dict:
-    """在"人确实停在那里"的帧上量三件事：偏了多少、有没有丢出画面、抖几下。
-
-    - err:   视口中心到光标的距离 / 视口短边的一半（0 = 正中，1 = 贴边）
-    - cover: 光标落在视口内的帧占比
-    - swings: 倍率曲线方向反转次数（一次推近+拉回算 2 次，越低越稳）
-    """
+    """量四件事：停顿帧偏了多少、停顿帧覆盖率、全片鼠标出画率、全景呼吸占比。"""
     if not frames or not cursor:
-        return {"err": 0.0, "cover": 1.0, "swings": 0, "n": 0}
+        return {"err": 0.0, "p90": 0.0, "cover": 1.0, "all_cover": 1.0,
+                "full_ratio": 1.0, "swings": 0, "n": 0}
 
     def nearest(t):
-        """cursor 按时间升序，二分取最接近 t 的样本。"""
         lo, hi = 0, len(cursor) - 1
         while lo < hi:
             mid = (lo + hi) // 2
@@ -498,28 +801,35 @@ def focus_metrics(frames, cursor, dwells, fit_w, fit_h, settle_s: float = 0.30) 
         return cursor[lo][1], cursor[lo][2]
 
     errs, inside, n = [], 0, 0
+    all_in, full_n = 0, 0
     for fr in frames:
         t = fr[0]
-        hit = None
-        for (a, b) in dwells:
-            if a + settle_s <= t <= b:
-                hit = (a, b)
-                break
-        if hit is None:
-            continue
         px, py = nearest(t)
-        vw, vh = fit_w / fr[3], fit_h / fr[3]
+        vw, vh = frame_viewport(fr, fit_w, fit_h)
+        in_now = abs(px - fr[1]) <= vw / 2.0 + 1.0 and abs(py - fr[2]) <= vh / 2.0 + 1.0
+        if in_now:
+            all_in += 1
+        if fr[3] <= 1.05:
+            full_n += 1
+        hit = any(a + settle_s <= t <= b for (a, b) in dwells)
+        if not hit:
+            continue
         errs.append(math.hypot(px - fr[1], py - fr[2]) / (min(vw, vh) / 2.0))
-        if abs(px - fr[1]) <= vw / 2.0 and abs(py - fr[2]) <= vh / 2.0:
+        if in_now:
             inside += 1
         n += 1
+    all_cover = all_in / len(frames)
+    full_ratio = full_n / len(frames)
     if not n:
-        return {"err": 0.0, "cover": 1.0, "swings": _swings(frames), "n": 0}
+        return {"err": 0.0, "p90": 0.0, "cover": 1.0, "all_cover": all_cover,
+                "full_ratio": full_ratio, "swings": _swings(frames), "n": 0}
     errs.sort()
     return {
         "err": statistics.median(errs),
         "p90": errs[int(0.9 * (len(errs) - 1))],
         "cover": inside / n,
+        "all_cover": all_cover,
+        "full_ratio": full_ratio,
         "swings": _swings(frames),
         "n": n,
     }
@@ -542,7 +852,7 @@ def _swings(frames, eps: float = 0.004) -> int:
 # --------------------------------------------------------------------------
 
 
-def analyze(proj_path: str, fps: int, aspect=None, verbose: bool = True):
+def analyze(proj_path: str, fps: int, aspect=None, mode=None, verbose: bool = True):
     with open(os.path.join(proj_path, "project.json"), encoding="utf-8") as f:
         proj = json.load(f)
     rec = proj["recordings"][0]
@@ -559,8 +869,9 @@ def analyze(proj_path: str, fps: int, aspect=None, verbose: bool = True):
     aw, ah = resolve_aspect(proj, aspect)
     fit_w, fit_h = fit_size(out_w, out_h, aw, ah)
     zmax = auto_max_scale(fit_w, fit_h)
+    zmode = resolve_mode(proj, mode)
 
-    cursor, clicks = [], []
+    cursor, raw_clicks = [], []
     for (t, kind, a, b, c, d) in evs:
         tv = (t - vt0) / 1e6
         if tv < 0 or tv > duration:
@@ -568,11 +879,31 @@ def analyze(proj_path: str, fps: int, aspect=None, verbose: bool = True):
         if kind == KIND_CURSOR:
             cursor.append((tv, a - vs["x"], b - vs["y"]))
         elif kind == KIND_BUTTON and b == 1:  # down
-            clicks.append((tv, c - vs["x"], d - vs["y"]))
+            raw_clicks.append((tv, c - vs["x"], d - vs["y"]))
 
-    points = extract_interest(cursor, clicks, out_w)
-    segs = build_segments(points, duration, out_w, out_h, fit_w, fit_h, zmax)
-    track = spring_track(segs, duration, out_w, out_h, fit_w, fit_h)
+    clicks = _filter_clicks(raw_clicks, cursor, duration, out_w, out_h)
+    ignored = len(raw_clicks) - len(clicks)
+
+    if zmode == "follow":
+        points = extract_interest(cursor, clicks, out_w,
+                                  dwell_min_ms=SMART_DWELL_MIN_MS,
+                                  include_dwells=True, src_h=out_h)
+        segs = _build_follow_segments(clicks, cursor, duration, out_w, out_h,
+                                      fit_w, fit_h, zmax)
+    elif zmode == "clicks":
+        points = extract_interest(cursor, clicks, out_w,
+                                  include_dwells=False, src_h=out_h)
+        segs = build_segments(points, duration, out_w, out_h, fit_w, fit_h, zmax,
+                              cursor=cursor, mode=zmode)
+    else:  # smart
+        points = extract_interest(cursor, clicks, out_w,
+                                  dwell_min_ms=SMART_DWELL_MIN_MS,
+                                  include_dwells=True, src_h=out_h)
+        segs = build_segments(points, duration, out_w, out_h, fit_w, fit_h, zmax,
+                              cursor=cursor, mode=zmode)
+
+    track = spring_track(segs, duration, out_w, out_h, fit_w, fit_h,
+                         cursor=cursor, mode=zmode)
     frames = sample_track(track, duration, fps)
 
     dwells = [(p["t0"], p["t1"]) for p in points if p["kind"] == "dwell"]
@@ -580,27 +911,29 @@ def analyze(proj_path: str, fps: int, aspect=None, verbose: bool = True):
 
     if verbose:
         asp_txt = f"{aw:g}:{ah:g}" if aw and ah else "跟随录制"
-        print(f"录制 {duration:.2f}s，光标样本 {len(cursor)}，点击 {len(clicks)}，"
-              f"取景比例 {asp_txt} → fit {fit_w:.0f}×{fit_h:.0f}"
+        ign_txt = f"（已过滤片头/片尾杂项 {ignored} 次）" if ignored else ""
+        print(f"录制 {duration:.2f}s，光标样本 {len(cursor)}，有效点击 {len(clicks)}{ign_txt}，"
+              f"模式 {zmode}，取景比例 {asp_txt} → fit {fit_w:.0f}×{fit_h:.0f}"
               f"（倍率上限 自动 {zmax:.2f} / 手动 {max_scale_for(fit_w, fit_h):.2f}）")
         print(f"兴趣点 {len(points)} 个 → 缩放段 {len(segs)} 段")
         for s in segs:
-            print(f"  {s['t0']:6.2f}s → {s['t1']:6.2f}s  "
+            tag = "点击" if s.get("hasClick") else "停顿"
+            print(f"  {s['t0']:6.2f}s → {s['t1']:6.2f}s  [{tag}] "
                   f"scale {s['scale']:.2f}  center ({s['cx']:.0f},{s['cy']:.0f})  "
-                  f"box {[round(v) for v in s['box']]}  hits {s['hits']}")
+                  f"hits {s['hits']}")
         sc = [f[3] for f in frames]
         if sc:
             print(f"viewport: scale {min(sc):.2f} ~ {max(sc):.2f}，"
-                  f"平均 {sum(sc) / len(sc):.2f}")
-        if metrics["n"]:
-            print(f"焦点质量: 中心误差中位 {metrics['err']:.2f} / p90 {metrics['p90']:.2f}"
-                  f"（视口短边为单位），光标在视口内 {metrics['cover'] * 100:.1f}%，"
-                  f"倍率反转 {metrics['swings']} 次（{metrics['n']} 帧）")
+                  f"平均 {sum(sc) / len(sc):.2f}，全景占比 {metrics['full_ratio'] * 100:.0f}%")
+        print(f"焦点质量: 全片光标在视口内 {metrics['all_cover'] * 100:.1f}%，"
+              f"停顿误差中位 {metrics['err']:.2f} / p90 {metrics['p90']:.2f}，"
+              f"倍率反转 {metrics['swings']} 次")
 
     return {
         "fps": fps, "durationUs": int(duration * 1e6),
         "width": out_w, "height": out_h,
         "aspect": [aw, ah] if aw and ah else [out_w, out_h],
+        "mode": zmode,
         "segments": segs, "frames": frames,
     }
 
@@ -613,7 +946,7 @@ def analyze(proj_path: str, fps: int, aspect=None, verbose: bool = True):
 def selftest(proj_path: str) -> int:
     """合成 fixture 的场景是已知的：逐条断言段、钳制、过冲与焦点精度。"""
     fps = 60
-    r = analyze(proj_path, fps, verbose=True)
+    r = analyze(proj_path, fps, mode="smart", verbose=True)
     segs, frames = r["segments"], r["frames"]
     aw, ah = r["aspect"]
     fit_w, fit_h = fit_size(r["width"], r["height"], aw, ah)
@@ -630,9 +963,9 @@ def selftest(proj_path: str) -> int:
         if s["cx"] - hw < -1 or s["cx"] + hw > r["width"] + 1:
             fails.append(f"段中心 {s['cx']} 导致 viewport 横向越界")
 
-    # 视口比例必须等于取景比例（画布比例是另一回事，别混）
-    for (t, cx, cy, sc) in frames:
-        w, h = fit_w / sc, fit_h / sc
+    for fr in frames:
+        t, cx, cy, sc = fr[0], fr[1], fr[2], fr[3]
+        w, h = frame_viewport(fr, fit_w, fit_h)
         if abs(w / h - aw / ah) > 0.01:
             fails.append(f"t={t} 视口比例 {w / h:.4f} ≠ 取景比例 {aw / ah:.4f}")
             break
@@ -649,7 +982,7 @@ def selftest(proj_path: str) -> int:
     if peak > tgt + 0.02:
         fails.append(f"弹簧过冲：峰值 {peak:.3f} > 目标 {tgt:.3f}")
 
-    # 焦点精度：合成场景里"人停在哪里"是已知的，停住之后视口必须对着它
+    # 焦点精度
     with open(os.path.join(proj_path, "project.json"), encoding="utf-8") as f:
         proj = json.load(f)
     rec = proj["recordings"][0]
@@ -659,14 +992,16 @@ def selftest(proj_path: str) -> int:
     cursor = [((t - vt0) / 1e6, a - vs["x"], b - vs["y"])
               for (t, kind, a, b, c, d) in evs if kind == KIND_CURSOR]
     cursor = [c for c in cursor if c[0] >= 0]
-    dwells = [(p["t0"], p["t1"]) for p in extract_interest(cursor, [], r["width"])
-              if p["kind"] == "dwell"]
+    dwells = [(p["t0"], p["t1"]) for p in extract_interest(
+        cursor, [], r["width"], dwell_min_ms=SMART_DWELL_MIN_MS) if p["kind"] == "dwell"]
     m = focus_metrics(frames, cursor, dwells, fit_w, fit_h)
     if m["n"]:
         if m["err"] > 0.45:
             fails.append(f"焦点误差过大：中位 {m['err']:.2f}（>0.45 视口短边）")
         if m["cover"] < 0.95:
             fails.append(f"光标落在视口内的帧只有 {m['cover'] * 100:.1f}%（<95%）")
+    if m["all_cover"] < 0.95:
+        fails.append(f"全片光标在视口内的帧只有 {m['all_cover'] * 100:.1f}%（<95%）")
 
     if fails:
         print("selftest 失败:")
@@ -675,7 +1010,7 @@ def selftest(proj_path: str) -> int:
         return 1
     print(f"selftest 通过 ✓  段数 {len(segs)}，帧数 {len(frames)}，"
           f"scale 峰值 {peak:.2f} / 目标 {tgt:.2f}，焦点误差 {m['err']:.2f}，"
-          f"覆盖率 {m['cover'] * 100:.0f}%")
+          f"全片覆盖率 {m['all_cover'] * 100:.1f}%")
     return 0
 
 
@@ -685,6 +1020,8 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--aspect", default=None,
                     help="取景比例 4:3 / 1:1 / 9:16 …；缺省读 project.json settings.zoom.aspect")
+    ap.add_argument("--mode", choices=ZOOM_MODES, default=None,
+                    help="跟焦风格：smart（智能点击跟随）/ clicks（仅点击）/ follow（柔和全程跟焦）")
     ap.add_argument("--out", default=None, help="默认写到 <proj>/zoom.json")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
@@ -692,7 +1029,7 @@ def main() -> int:
     if a.selftest:
         return selftest(a.proj)
 
-    r = analyze(a.proj, a.fps, a.aspect)
+    r = analyze(a.proj, a.fps, a.aspect, a.mode)
     out = a.out or os.path.join(a.proj, "zoom.json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump(r, f, ensure_ascii=False)

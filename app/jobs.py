@@ -169,6 +169,7 @@ class Manager:
         self.task: Task | None = None
         self._lock = threading.Lock()
         self._stop_flag = threading.Event()
+        self.on_task_done = None
 
     # -- 公共 -------------------------------------------------------------
 
@@ -348,6 +349,12 @@ class Manager:
         finally:
             task.ended = time.time()
             task.proc = None
+            cb = self.on_task_done
+            if cb:
+                try:
+                    cb(task)
+                except Exception:                   # noqa: BLE001
+                    pass
 
     @staticmethod
     def _error_text(task: Task, rc: int) -> str:

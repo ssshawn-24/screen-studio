@@ -160,16 +160,22 @@ def _window_size() -> tuple[int, int, tuple[int, int]]:
 # -- 服务 ---------------------------------------------------------------
 
 def start_server(port: int):
-    """起本地服务（后台线程），返回 (httpd, manager, 静态资源目录)。"""
+    """起本地服务（后台线程），返回 (httpd, manager, 静态资源目录, server模块)。"""
     sys.path.insert(0, str(HERE))
-    from server import MGR, WEB, serve       # 延迟导入：--run 分发时不该拉起服务
-    httpd = serve("127.0.0.1", port)
+    import server                            # 延迟导入：--run 分发时不该拉起服务
+    httpd = server.serve("127.0.0.1", port)
     threading.Thread(target=httpd.serve_forever, name="httpd", daemon=True).start()
-    return httpd, MGR, WEB
+    return httpd, server.MGR, server.WEB, server
 
 
-def stop_server(httpd, mgr, timeout: float = 12.0) -> None:
-    """关窗收摊：先收采集进程，再关服务。两步都必须做，缺一个就是孤儿。"""
+def stop_server(httpd, mgr, srv=None, timeout: float = 12.0) -> None:
+    """关窗收摊：先撤全局热键、收采集进程，再关服务。缺一个就是孤儿。"""
+    if srv is not None:
+        try:
+            srv.stop_hotkey()
+            srv.set_window_hooks(None, None)
+        except Exception:                       # noqa: BLE001
+            pass
     try:
         mgr.shutdown(timeout)
     except Exception:                           # noqa: BLE001
@@ -204,7 +210,7 @@ def run(port: int) -> int:
     print(f"WebView2 运行时: {ver}", flush=True)
 
     try:
-        httpd, mgr, web_dir = start_server(port)
+        httpd, mgr, web_dir, srv = start_server(port)
     except Exception:                           # noqa: BLE001
         _fail("本地服务没起来（端口被占用或权限不足）", traceback.format_exc())
         return 1
@@ -216,9 +222,26 @@ def run(port: int) -> int:
     rc = 0
     try:
         w, h, min_size = _window_size()
-        webview.create_window("screen-studio", url=url, width=w, height=h,
-                              min_size=min_size, background_color="#14161c",
-                              text_select=True, zoomable=False)
+        win = webview.create_window("screen-studio", url=url, width=w, height=h,
+                                    min_size=min_size, background_color="#14161c",
+                                    text_select=True, zoomable=False)
+
+        def _bring_front() -> None:
+            win.restore()
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    hwnd = ctypes.windll.user32.FindWindowW(None, "screen-studio")
+                    if hwnd:
+                        ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        ctypes.windll.user32.SetForegroundWindow(hwnd)
+                except Exception:               # noqa: BLE001
+                    pass
+
+        srv.set_window_hooks(minimize=win.minimize, restore=_bring_front)
+        hk = srv.start_hotkey()
+        if hk:
+            print(f"全局录制快捷键: {hk}", flush=True)
         created = True
         webview.start(icon=str(icon) if icon.is_file() else None)
     except KeyboardInterrupt:
@@ -235,7 +258,7 @@ def run(port: int) -> int:
                   BROWSER_HINT + "\n\n  装依赖  python -m pip install -U pywebview")
             rc = NEEDS_BROWSER
     finally:
-        stop_server(httpd, mgr)
+        stop_server(httpd, mgr, srv)
     return rc
 
 

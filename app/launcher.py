@@ -82,7 +82,7 @@ if getattr(sys, "frozen", False) and len(sys.argv) > 2 and sys.argv[1] == "--run
 
 sys.path.insert(0, str(HERE))
 
-from server import serve  # noqa: E402
+from server import serve, start_hotkey, stop_hotkey  # noqa: E402
 
 
 def free_port(preferred: int) -> int:
@@ -114,11 +114,14 @@ def serve_only(port: int) -> int:
 
 def browser_main(port: int) -> int:
     httpd = serve("127.0.0.1", port)
+    hk = start_hotkey()
     url = f"http://127.0.0.1:{port}/"
 
     print("=" * 56)
     print("  screen-studio （浏览器模式）")
     print(f"  界面地址: {url}")
+    if hk:
+        print(f"  全局快捷键: {hk}")
     print("  关闭本窗口即停止服务")
     print("=" * 56)
 
@@ -135,6 +138,7 @@ def browser_main(port: int) -> int:
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
+        stop_hotkey()
         httpd.server_close()
     return 0
 
