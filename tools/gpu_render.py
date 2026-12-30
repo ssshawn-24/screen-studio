@@ -45,6 +45,10 @@ import render as cpu            # 别名：本模块自己也导出了 render()�
 FPS = cpu.FPS
 CHUNK = 90                 # if 链深度 = CHUNK-1；实测 95 可、109 不可
 GRAPH_EXT = ".graph"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_PROBE_CACHE: dict[str, tuple[bool, str]] = {}
+_SCRIPT_FLAG_CACHE: dict[str, str] = {}
+_HWACCEL_CACHE: dict[str, set[str]] = {}
 
 
 # --------------------------------------------------------------------------
@@ -52,22 +56,98 @@ GRAPH_EXT = ".graph"
 # --------------------------------------------------------------------------
 
 
-def probe_support(ffmpeg: str = "ffmpeg") -> tuple[bool, str]:
-    """返回 (能不能跑, 不能跑的原因)。只看两件事：libplacebo 滤镜 + cuda 解码。"""
+def _hwaccels(ffmpeg: str = "ffmpeg") -> set[str]:
+    if ffmpeg in _HWACCEL_CACHE:
+        return _HWACCEL_CACHE[ffmpeg]
+    try:
+        h = subprocess.run([ffmpeg, "-hide_banner", "-hwaccels"],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=30, creationflags=_NO_WINDOW)
+        out = {ln.strip().lower() for ln in (h.stdout or "").splitlines()
+               if ln.strip() and not ln.strip().endswith(":")}
+    except Exception:
+        out = set()
+    _HWACCEL_CACHE[ffmpeg] = out
+    return out
+
+
+def _script_flag(ffmpeg: str = "ffmpeg") -> str:
+    """FFmpeg 9+ 移除了 -filter_complex_script，改用通用语法 -/filter_complex；
+    旧版（<=6）只认 -filter_complex_script。按 -h 结果自动选，兼容新旧 FFmpeg。
+    """
+    if ffmpeg in _SCRIPT_FLAG_CACHE:
+        return _SCRIPT_FLAG_CACHE[ffmpeg]
+    flag = "-filter_complex_script"
+    try:
+        r = subprocess.run([ffmpeg, "-hide_banner", "-h", "filter_complex_script"],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=15, creationflags=_NO_WINDOW)
+        text = (r.stdout or "") + "\n" + (r.stderr or "")
+        if "unknown help option" in text.lower():
+            flag = "-/filter_complex"
+    except Exception:
+        pass
+    _SCRIPT_FLAG_CACHE[ffmpeg] = flag
+    return flag
+
+
+def decode_candidates(ffmpeg: str = "ffmpeg", enc_name: str = "") -> list[str]:
+    """按显卡类型选解码后端顺序，最终都能以 cpu 解码 + libplacebo(Vulkan) 兜底。"""
+    hw = _hwaccels(ffmpeg)
+    cands: list[str] = []
+    if enc_name.endswith("_nvenc") and "cuda" in hw:
+        cands.append("cuda")
+    if sys.platform == "win32" and "d3d11va" in hw:
+        cands.append("d3d11va")
+    if "cuda" in hw and "cuda" not in cands and not enc_name.endswith("_amf"):
+        cands.append("cuda")
+    cands.append("cpu")
+    return cands
+
+
+def _decode_input_args(hw_decode: str) -> list[str]:
+    if hw_decode == "cuda":
+        return ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if hw_decode == "d3d11va":
+        return ["-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"]
+    return []
+
+
+def probe_support(ffmpeg: str = "ffmpeg", enc_name: str = "") -> tuple[bool, str]:
+    """返回 (能不能跑, 不能跑的原因)：检查 libplacebo 滤镜与本机 Vulkan 初始化。"""
+    if ffmpeg in _PROBE_CACHE:
+        return _PROBE_CACHE[ffmpeg]
     try:
         f = subprocess.run([ffmpeg, "-hide_banner", "-filters"],
-                           capture_output=True, text=True, errors="replace", timeout=30)
+                           capture_output=True, text=True, errors="replace",
+                           timeout=30, creationflags=_NO_WINDOW)
         filters = f.stdout or ""
-        h = subprocess.run([ffmpeg, "-hide_banner", "-hwaccels"],
-                           capture_output=True, text=True, errors="replace", timeout=30)
-        hw = h.stdout or ""
     except Exception as e:                       # ffmpeg 不在 PATH 等
         return False, f"调不到 ffmpeg（{e}）"
     if "libplacebo" not in filters:
-        return False, "这个 ffmpeg 没编 libplacebo（需要 gyan 的 full build）"
-    if "cuda" not in hw.lower():
-        return False, "这个 ffmpeg 不支持 cuda 硬解"
-    return True, ""
+        res = (False, "这个 ffmpeg 没编 libplacebo（需要 gyan 的 full build）")
+        _PROBE_CACHE[ffmpeg] = res
+        return res
+    # 实跑 1 帧 64x64 验 Vulkan/libplacebo 真能初始化（避免无驱动机器假阳性）
+    try:
+        t = subprocess.run(
+            [ffmpeg, "-hide_banner", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=black:s=64x64:d=0.05:r=30",
+             "-vf", "libplacebo=w=64:h=64:format=yuv420p",
+             "-frames:v", "1", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=30, creationflags=_NO_WINDOW,
+        )
+        if t.returncode != 0 or not t.stdout:
+            err = (t.stderr or b"").decode("utf-8", "replace").strip()
+            last = (err.splitlines() or ["libplacebo 初始化失败"])[-1]
+            res = (False, f"libplacebo/Vulkan 不可用（{last}）")
+            _PROBE_CACHE[ffmpeg] = res
+            return res
+    except Exception as e:
+        return False, f"libplacebo 探测异常（{e}）"
+    res = (True, "")
+    _PROBE_CACHE[ffmpeg] = res
+    return res
 
 
 # --------------------------------------------------------------------------
@@ -136,10 +216,11 @@ def cursor_positions(track: list, start: int, n: int) -> tuple[list[float], list
 
 
 def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
-                bg_from: str, radius: int, sprite_hw: tuple[int, int]) -> str:
+                bg_from: str, radius: int, sprite_hw: tuple[int, int],
+                hw_decode: str = "cuda") -> str:
     """一块 n 帧的完整滤镜图。
 
-    链路：cuda 解码 -> hwdownload -> fps=60 定帧 -> 光标 overlay（源图空间）
+    链路：cuda/d3d11va/cpu 解码 -> (hwdownload) -> fps=60 定帧 -> 光标 overlay（源图空间）
           -> libplacebo（逐帧裁剪/缩放/定位/圆角/纯色底）-> yuv420p
     `setpts=PTS-STARTPTS` 保证 t 从 0 开始：分段时用了 -ss，PTS 起点不一定是 0，
     而表达式链是按「块内第几帧」生成的。
@@ -165,7 +246,8 @@ def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
           f":extra_opts='upscaler=bilinear:downscaler=bilinear'"
           f":format=yuv420p")
 
-    head = f"[0:v]hwdownload,format=nv12,setpts=PTS-STARTPTS,fps={FPS}[base]"
+    dl = "hwdownload," if hw_decode in ("cuda", "d3d11va") else ""
+    head = f"[0:v]{dl}format=nv12,setpts=PTS-STARTPTS,fps={FPS}[base]"
     if track:
         xs, ys = cursor_positions(track, start, n)
         return (
@@ -184,7 +266,7 @@ def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
-    r = subprocess.run(cmd, capture_output=True)
+    r = subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
     return r.returncode, (r.stderr or b"").decode("utf-8", "replace").strip()
 
 
@@ -220,6 +302,9 @@ def render(cfg: dict) -> int:
 
     enc = encoders.encoder_args(cfg["enc_name"], qp=cfg["qp"], mode="render")
     src_video = cfg["video"]
+    script_flag = _script_flag(ffmpeg)
+    candidates = decode_candidates(ffmpeg, cfg["enc_name"])
+    hw_decode: str | None = None
 
     parts = []
     t_all = time.perf_counter()
@@ -227,24 +312,36 @@ def render(cfg: dict) -> int:
     for s in range(start, end, CHUNK):
         n = min(CHUNK, end - s)
         gpath = os.path.join(tmp, "chunk.graph")
-        with open(gpath, "w", encoding="utf-8") as f:
-            f.write(build_graph(geo, frames, track, s, n, cfg["bg_from"],
-                                cfg["radius"], sprite_hw))
         part = os.path.join(tmp, f"part{len(parts):03d}.mp4")
-        cmd = [ffmpeg, "-y", "-v", "error"]
-        if s > 0:
-            cmd += ["-ss", f"{s / FPS:.6f}"]
-        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", src_video]
-        if sprite_path:
-            cmd += ["-stream_loop", "-1", "-f", "rawvideo", "-pix_fmt", "rgba",
-                    "-s", f"{sprite_hw[0]}x{sprite_hw[1]}", "-r", str(FPS),
-                    "-i", sprite_path]
-        cmd += ["-filter_complex_script", gpath, "-map", "[v]", "-frames:v", str(n)]
-        cmd += enc + ["-g", "120", part]
 
-        t0 = time.perf_counter()
-        rc, err = _run(cmd)
-        dt = time.perf_counter() - t0
+        try_decs = [hw_decode] if hw_decode is not None else candidates
+        rc, err, dt = 1, "", 0.0
+        for dec_mode in try_decs:
+            with open(gpath, "w", encoding="utf-8") as f:
+                f.write(build_graph(geo, frames, track, s, n, cfg["bg_from"],
+                                    cfg["radius"], sprite_hw, hw_decode=dec_mode))
+            cmd = [ffmpeg, "-y", "-v", "error"]
+            if s > 0:
+                cmd += ["-ss", f"{s / FPS:.6f}"]
+            cmd += _decode_input_args(dec_mode) + ["-i", src_video]
+            if sprite_path:
+                cmd += ["-stream_loop", "-1", "-f", "rawvideo", "-pix_fmt", "rgba",
+                        "-s", f"{sprite_hw[0]}x{sprite_hw[1]}", "-r", str(FPS),
+                        "-i", sprite_path]
+            cmd += [script_flag, gpath, "-map", "[v]", "-frames:v", str(n)]
+            cmd += enc + ["-g", "120", part]
+
+            t0 = time.perf_counter()
+            rc, err = _run(cmd)
+            dt = time.perf_counter() - t0
+            if rc == 0:
+                if hw_decode is None:
+                    hw_decode = dec_mode
+                break
+            if hw_decode is None and len(try_decs) > 1:
+                last = (err.splitlines() or [""])[-1]
+                print(f"  GPU 解码 {dec_mode} 不可用（{last}），尝试下一后端 …", flush=True)
+
         if rc != 0:
             last = (err.splitlines() or [""])[-1]
             print(f"GPU 管线 块 {len(parts)}（帧 {s}..{s + n}）失败: {last}", file=sys.stderr)
@@ -254,7 +351,7 @@ def render(cfg: dict) -> int:
             return 1
         parts.append(part)
         done += n
-        print(f"  GPU 块 {len(parts):2d}: 帧 {s}..{s + n}  "
+        print(f"  GPU 块 {len(parts):2d} ({hw_decode}): 帧 {s}..{s + n}  "
               f"{1000 * dt / n:5.1f} ms/帧  累计 {done}/{end - start}", flush=True)
 
     # 拼接（-c copy 无损，块之间没有重编码损失）

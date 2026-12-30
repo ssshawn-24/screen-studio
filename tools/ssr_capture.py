@@ -29,6 +29,8 @@ import time
 import audio
 import encoders
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 # --------------------------------------------------------------------------
 # 二进制布局（务必与 crates/events、crates/capture 保持一致）
 # --------------------------------------------------------------------------
@@ -248,7 +250,7 @@ def probe_frame_index(video: str, ffprobe: str = "ffprobe") -> list[tuple[int, i
         [ffprobe, "-v", "error", "-select_streams", "v:0",
          "-show_entries", "packet=pts_time,duration_time,flags",
          "-of", "compact=p=0:nk=0", video],
-        capture_output=True, text=True,
+        capture_output=True, text=True, creationflags=_NO_WINDOW,
     )
     if r.returncode != 0:
         raise RuntimeError(f"ffprobe failed: {r.stderr.strip()}")
@@ -364,7 +366,7 @@ class AudioCapture:
         self.proc = subprocess.Popen(
             audio.capture_cmd(self.device, self.path, self.ffmpeg),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            bufsize=0,
+            bufsize=0, creationflags=_NO_WINDOW,
         )
         threading.Thread(target=self._read_progress, name=f"audio-{self.kind}",
                          daemon=True).start()
@@ -488,7 +490,7 @@ def main() -> int:
     capture_start_us = now_us()
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        bufsize=0,
+        bufsize=0, creationflags=_NO_WINDOW,
     )
 
     # 读 -progress 输出，抓第一帧到达的墙钟时刻

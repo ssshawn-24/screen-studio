@@ -30,6 +30,7 @@ REC_DIR = DATA_ROOT / "recordings"
 # 打包后 sys.executable 是 app 自己的 exe，不能当解释器用。launcher.py 里留了
 # `--run <script.py>` 的分发入口：冻结状态下所有子进程都走它。
 FROZEN = bool(getattr(sys, "frozen", False))
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def tool_cmd(script: str) -> list[str]:
@@ -327,6 +328,7 @@ class Manager:
                 errors="replace",
                 bufsize=1,
                 env=env,
+                creationflags=_NO_WINDOW,
             )
             task.proc = proc
             assert proc.stdout is not None

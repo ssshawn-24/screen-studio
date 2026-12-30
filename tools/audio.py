@@ -28,6 +28,7 @@ import subprocess
 SAMPLE_RATE = 48000
 CHANNELS = 2
 AAC_BITRATE = "192k"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 TRACK_LABELS = {"system": "系统声音", "mic": "麦克风"}
 
@@ -60,6 +61,7 @@ def list_devices(ffmpeg: str = "ffmpeg", timeout: float = 20.0) -> list[str]:
         r = subprocess.run(
             [ffmpeg, "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
             capture_output=True, timeout=timeout, text=True, errors="replace",
+            creationflags=_NO_WINDOW,
         )
     except Exception:
         return []
@@ -120,6 +122,7 @@ def probe(path: str, ffprobe: str = "ffprobe") -> dict:
              "-show_entries", "stream=codec_name,sample_rate,channels:format=duration",
              "-of", "json", path],
             capture_output=True, text=True, timeout=20, errors="replace",
+            creationflags=_NO_WINDOW,
         )
         if r.returncode != 0:
             return {}

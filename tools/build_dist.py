@@ -51,9 +51,9 @@ start "" "%~dp0{exe}"
 
 BROWSER_CMD = """@echo off
 rem 兜底入口：没有 WebView2 运行时 / 桌面窗口打不开时用这个。
-rem 起的是同一个本地服务 + 同一个界面，只是用默认浏览器打开。关闭本窗口即停止服务。
+rem 起的是同一个本地服务 + 同一个界面，只是用默认浏览器打开。
 cd /d "%~dp0"
-"%~dp0{exe}" --browser
+start "" "%~dp0{exe}" --browser
 """
 
 WEBVIEW2_NOTE = """screen-studio 桌面版 —— 运行前提与兜底方式
@@ -89,7 +89,7 @@ def log(msg: str) -> None:
     print(f"[build] {msg}", flush=True)
 
 
-def check_tools() -> None:
+def check_tools(require_ffmpeg: bool = True) -> None:
     try:
         import PyInstaller  # noqa: F401
     except ImportError:
@@ -102,9 +102,10 @@ def check_tools() -> None:
         from webview.platforms import winforms  # noqa: F401
     except Exception as e:                      # noqa: BLE001
         raise SystemExit(f"pywebview 的 Windows 后端不可用（pythonnet）：{e}")
-    for exe in ("ffmpeg", "ffprobe"):
-        if not shutil.which(exe):
-            raise SystemExit(f"PATH 里找不到 {exe}（用 --no-ffmpeg 可以跳过打包它）")
+    if require_ffmpeg:
+        for exe in ("ffmpeg", "ffprobe"):
+            if not shutil.which(exe):
+                raise SystemExit(f"PATH 里找不到 {exe}（用 --no-ffmpeg 可以跳过打包它）")
 
 
 def clean() -> None:
@@ -121,7 +122,7 @@ def run_pyinstaller() -> Path:
     icon = ROOT / "app" / "web" / "icon.ico"    # 任务栏/标题栏图标（app/web 会被整目录带上）
     args = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--onedir", "--console",
+        "--noconfirm", "--clean", "--onedir", "--windowed",
         "--name", APP_NAME,
         "--distpath", str(DIST),
         "--workpath", str(ROOT / "build"),
@@ -283,8 +284,7 @@ def main() -> int:
     ap.add_argument("--no-smoke", action="store_true")
     a = ap.parse_args()
 
-    if not a.no_ffmpeg:
-        check_tools()
+    check_tools(require_ffmpeg=not a.no_ffmpeg)
     clean()
     out = run_pyinstaller()
     if not a.no_ffmpeg:

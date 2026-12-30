@@ -51,6 +51,7 @@ import encoders
 
 FPS = 60
 CURSOR_BASE = 44          # 光标的源图基准高度（px），输出时随 scale 等比放大
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 # --------------------------------------------------------------------------
@@ -311,7 +312,10 @@ def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
             if n <= 0:
                 break
             p = os.path.join(tmpdir, f"part{j:02d}.mp4")
-            cmd = [sys.executable, os.path.abspath(__file__), a.proj,
+            prefix = ([sys.executable, "--run", os.path.abspath(__file__)]
+                      if getattr(sys, "frozen", False)
+                      else [sys.executable, os.path.abspath(__file__)])
+            cmd = prefix + [a.proj,
                    "--start", str(s), "--preview", str(n), "--threads", "1",
                    "--qp", str(a.qp), "--out", p]
             if a.canvas:
@@ -331,7 +335,8 @@ def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
             if a.ffmpeg != "ffmpeg":
                 cmd += ["--ffmpeg", a.ffmpeg]
             procs.append((j, p, subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                                 stderr=subprocess.PIPE)))
+                                                 stderr=subprocess.PIPE,
+                                                 creationflags=_NO_WINDOW)))
             segs.append(p)
             print(f"  段 {j}: 帧 {s}..{s + n}  -> {os.path.basename(p)}", flush=True)
 
@@ -350,7 +355,8 @@ def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
             for p in segs:
                 f.write("file '" + p.replace("\\", "/") + "'\n")
         cc = subprocess.run([a.ffmpeg, "-y", "-v", "error", "-f", "concat", "-safe", "0",
-                             "-i", listfile, "-c", "copy", out], capture_output=True)
+                             "-i", listfile, "-c", "copy", out], capture_output=True,
+                            creationflags=_NO_WINDOW)
         if cc.returncode != 0:
             print("拼接失败: " + cc.stderr.decode("utf-8", "replace")[:300], file=sys.stderr)
             return 1
@@ -492,14 +498,15 @@ def main() -> int:
 
     # GPU 管线：4K 的主力路径。libplacebo 不做渐变背景/阴影/点击脉冲，
     # 所以只在画布大（>4MP，CPU 路径已经慢到不可用）时才自动选它。
-    if a.pipeline != "cpu" and not a.legacy:
+    want_gpu = a.pipeline == "gpu" or (a.pipeline == "auto" and cw0 * ch0 > 4_000_000)
+    if want_gpu and not a.legacy:
         import gpu_render                     # 延迟导入：gpu_render 反过来依赖本模块的常量
-        ok, why = gpu_render.probe_support(a.ffmpeg)
-        want = a.pipeline == "gpu" or cw0 * ch0 > 4_000_000
-        if ok and want:
+        ok, why = gpu_render.probe_support(a.ffmpeg, enc_name)
+        if ok:
+            dec_label = gpu_render.decode_candidates(a.ffmpeg, enc_name)[0]
             if mb_on:
                 print("动态模糊: GPU 管线未实现（需要 --pipeline cpu）")
-            print(f"管线: gpu（cuda 解码 + libplacebo 合成 + {enc_name}，"
+            print(f"管线: gpu（{dec_label} 解码 + libplacebo 合成 + {enc_name}，"
                   f"背景为纯色 {bg_from}，无渐变/阴影/点击脉冲）")
             rc = gpu_render.render({
                 "proj": a.proj, "out": out, "ffmpeg": a.ffmpeg, "video": video,
@@ -515,7 +522,7 @@ def main() -> int:
             if rc != 2:
                 return rc
             print("GPU 管线首块就失败，回退 CPU 合成")
-        elif not ok and want:
+        else:
             if a.pipeline == "gpu":
                 print(f"--pipeline gpu 不可用: {why}", file=sys.stderr)
                 return 2
@@ -537,7 +544,7 @@ def main() -> int:
     dec_cmd += ["-i", video, "-vf", f"fps={FPS}", "-f", "rawvideo",
                 "-pix_fmt", "rgb24", "-"]
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           bufsize=content_w * 4 * 4)
+                           bufsize=content_w * 4 * 4, creationflags=_NO_WINDOW)
 
     frame_bytes = src_w * src_h * 3
     total = len(frames)
@@ -568,7 +575,7 @@ def main() -> int:
         enc_cmd += ["-vf", "format=yuv420p"]
     enc_cmd += ["-g", "120", out]
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                           bufsize=content_w * 4 * 4)
+                           bufsize=content_w * 4 * 4, creationflags=_NO_WINDOW)
 
     n_workers = a.threads if a.threads > 0 else min(4, os.cpu_count() or 2)
     print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  "

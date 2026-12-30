@@ -172,6 +172,7 @@ class Doc:
         return {
             "settings": copy.deepcopy(self.pj.get("settings", {})),
             "segments": copy.deepcopy(self.segments),
+            "aspect": copy.deepcopy(self.aspect),
         }
 
     def _push(self) -> None:
@@ -183,6 +184,15 @@ class Doc:
     def _restore(self, snap: dict) -> None:
         self.pj["settings"] = copy.deepcopy(snap["settings"])
         self.segments = copy.deepcopy(snap["segments"])
+        # 同步恢复取景比例与派生几何：否则撤销“换比例”后 frames/zoom.json 会沿用旧 fit
+        if "aspect" in snap:
+            raw = snap["aspect"]
+        else:
+            raw = ((self.pj.get("settings") or {}).get("zoom") or {}).get("aspect")
+        aw, ah = autozoom.parse_aspect(raw)
+        self.aspect = [aw, ah] if aw and ah else None
+        self.fit_w, self.fit_h = autozoom.fit_size(self.w, self.h, aw, ah)
+        self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
         self._persist()
 
     # -- 派生 --------------------------------------------------------------

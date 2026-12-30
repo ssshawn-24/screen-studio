@@ -89,6 +89,7 @@ _SOFT_SRC = ["-f", "lavfi", "-i", "testsrc2=d=0.1:s=256x144:r=15"]
 # 与真实录制完全一致的输入路径：D3D11 硬件帧 -> CPU 下载
 _CAP_SRC = ["-f", "lavfi", "-i", "ddagrab=output_idx=0:framerate=30",
             "-vf", "hwdownload,format=bgra,format=yuv420p", "-frames:v", "10"]
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _try_encode(src: list[str], name: str, ffmpeg: str, timeout: float) -> bool:
@@ -96,7 +97,8 @@ def _try_encode(src: list[str], name: str, ffmpeg: str, timeout: float) -> bool:
     cmd += encoder_args(name, qp=25)
     cmd += ["-pix_fmt", "yuv420p", "-f", "matroska", "-"]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                           creationflags=_NO_WINDOW)
     except Exception:
         return False
     return r.returncode == 0 and len(r.stdout) > 512

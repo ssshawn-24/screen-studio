@@ -39,8 +39,19 @@ def _bundle_bin() -> None:
         os.environ["PATH"] = str(b) + os.pathsep + os.environ.get("PATH", "")
 
 
+def _ensure_stdio() -> None:
+    """--windowed 打包版双击启动时没有控制台，sys.stdout/stderr 可能是 None；
+    补成 devnull 防止 print() 报 AttributeError。子进程（--run）挂了管道时句柄有效，不受影响。
+    """
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def _run_script(script: str, args: list[str]) -> int:
     import runpy
+    _ensure_stdio()
     p = Path(script).resolve()
     if not p.is_file():
         print(f"找不到脚本: {p}", file=sys.stderr)
@@ -50,7 +61,7 @@ def _run_script(script: str, args: list[str]) -> int:
     # 解码就成乱码，所以管道场景统一改成 UTF-8 行缓冲。控制台直跑保持原样。
     for stream in (sys.stdout, sys.stderr):
         try:
-            if not stream.isatty():
+            if stream is not None and not stream.isatty():
                 stream.reconfigure(line_buffering=True, encoding="utf-8",
                                    errors="replace")
         except Exception:
@@ -64,6 +75,7 @@ def _run_script(script: str, args: list[str]) -> int:
     return 0
 
 
+_ensure_stdio()
 _bundle_bin()
 if getattr(sys, "frozen", False) and len(sys.argv) > 2 and sys.argv[1] == "--run":
     raise SystemExit(_run_script(sys.argv[2], sys.argv[3:]))
