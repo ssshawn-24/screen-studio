@@ -44,6 +44,22 @@ def tool_cmd(script: str) -> list[str]:
 FRAME_RE = re.compile(r"(\d+)/(\d+)\s+frames")
 
 
+def _kill_tree(pid: int) -> None:
+    """杀掉整棵进程树。
+
+    只 kill 直接子进程会留孤儿：ssr_capture 下面还有 ffmpeg（以及每轨音频的
+    ffmpeg），进程死了它们照样在录屏/占着文件句柄。所以走 taskkill /T。
+    """
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                       capture_output=True, timeout=15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:                           # noqa: BLE001
+        pass
+
+
 def _list_projects() -> list[dict]:
     """扫描 recordings/ 下的 .ssproj 目录。"""
     out = []
@@ -214,6 +230,42 @@ class Manager:
                 t.proc.stdin.flush()
         except Exception:
             pass
+
+    def shutdown(self, timeout: float = 12.0) -> None:
+        """关窗时收摊：保证返回后不再有子进程在跑。
+
+        先走优雅路径（写 stdin 换行 → ssr_capture 给 ffmpeg 发 q 并写完文件尾，
+        这个过程本身要几秒）。超时才整棵进程树强杀——强杀会留下没封装的 mkv，
+        但总比关不掉窗口、留一堆孤儿 ffmpeg 强。
+        """
+        with self._lock:
+            t = self.task
+        if t is None:
+            return
+        proc = t.proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+        except Exception:                       # noqa: BLE001
+            pass
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if t.proc is None:                  # _run 的 finally 已经把 proc 清掉
+                return
+            time.sleep(0.05)
+        proc = t.proc
+        if proc is not None and proc.poll() is None:
+            _kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=5)
+            except Exception:                   # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:               # noqa: BLE001
+                    pass
 
     # -- autozoom / 渲染 ---------------------------------------------------
 

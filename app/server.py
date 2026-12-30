@@ -72,6 +72,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 工具 ------------------------------------------------------------
 
+    def _write(self, data: bytes) -> None:
+        # 关窗时前端还在轮询 /api/*，连接会被一起掐断。这是正常现象，
+        # 不该在控制台刷一屏 ConnectionAbortedError。
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
     def _send_json(self, obj, code: int = 200) -> None:
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -79,7 +87,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        self._write(data)
 
     def _send_bytes(self, data: bytes, ctype: str) -> None:
         self.send_response(200)
@@ -88,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
         # 界面是单文件、改完就刷：不能让它被浏览器缓存，否则改了 UI 还看到旧页面
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
-        self.wfile.write(data)
+        self._write(data)
 
     def _404(self) -> None:
         self._send_json({"error": "not found", "path": self.path}, 404)

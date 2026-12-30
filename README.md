@@ -11,12 +11,14 @@
 4K 导出走 GPU 管线（cuda 解码 → libplacebo 合成 → NVENC），实测 **0.33× 实时**，
 是 CPU 合成（0.06×）的 **5.9 倍**；动态模糊按视口速度自适应，静止画面逐位相同；
 **取景比例与输出画布彼此独立**（16:9 / 4:3 / 1:1 / 竖屏随意组合），倍率上限按像素算、
-不再被 16:9 锁死；`tools/build_dist.py` 出一个自带 ffmpeg 的免安装包。数据见 §9。
+不再被 16:9 锁死；编辑器有**真桌面窗口**（pywebview + WebView2，无地址栏、关窗即收摊），
+`tools/build_dist.py` 出一个自带 ffmpeg 的免安装包。数据见 §9。
 
 一键跑通全链路：
 
 ```bash
-python app/launcher.py                                  # 图形界面（浏览器版编辑器）
+python app/launcher.py                    # 桌面窗口（双击 exe 也是这条路）
+python app/launcher.py --browser           # 浏览器兜底（不依赖任何第三方包）
 ```
 
 ```bash
@@ -24,6 +26,9 @@ python tools/ssr_capture.py   -o out.ssproj -d 0 -t 10   # 录
 python tools/autozoom.py        out.ssproj               # 算缩放轨迹
 python tools/render.py          out.ssproj               # 出片 -> out.ssproj/render.mp4
 ```
+
+> 桌面窗口需要一次 `python -m pip install pywebview`（外加系统自带的 WebView2 运行时）；
+> 不想装就走 `--browser`，两条路用的是同一个本地服务和同一个 `app/web/index.html`。
 
 ---
 
@@ -58,11 +63,13 @@ python tools/verify_proj.py fixtures/demo.ssproj --strict
 
 ```
 app/
-  launcher.py  双击入口：起本地服务 + 自动开浏览器
+  launcher.py  双击入口：桌面窗口（pywebview）/ --browser 浏览器 / --serve 只起服务
+  desktop.py   桌面外壳：原生窗口 + WebView2，关窗时连录制进程一起收干净
   server.py    仅标准库的 HTTP 服务（静态页 / JSON API / 支持 Range 的媒体流）
-  jobs.py      录制 / autozoom / 渲染的后台任务管理，前端轮询进度
+  jobs.py      录制 / autozoom / 渲染的后台任务管理，前端轮询进度 + 关窗时的进程树清理
   editor.py    编辑态：设置与焦点框落盘（project.json / zoom.json）+ undo/redo
   web/index.html  单文件编辑器界面（零依赖，无构建步骤）
+  web/icon.ico    窗口/任务栏图标（16~256 多尺寸）
 crates/
   events/    光标与按键采集，定长二进制事件流（125Hz）
   capture/   ffmpeg 子进程编排、命令行构造、帧索引生成
@@ -208,6 +215,7 @@ python tools/render.py out.ssproj --canvas 3840x2160 --pipeline gpu
 python tools/render.py fixtures/p0-demo.ssproj --pipeline cpu      # 逐位对比用
 
 # 打包成可分发目录 + zip（含 ffmpeg/ffprobe，约 490 MB 目录 / zip 更小）
+# 产物：screen-studio.exe（桌面窗口）、启动.cmd、浏览器模式.cmd、WebView2 依赖说明.md
 python tools/build_dist.py
 python tools/build_dist.py --no-ffmpeg --no-zip                    # 瘦包，要求目标机有 ffmpeg
 
@@ -224,13 +232,32 @@ target/release/ssr-record.exe --inspect out.ssproj
 ## 5. 编辑器（P3）
 
 ```bash
-python app/launcher.py          # 起服务并自动打开 http://127.0.0.1:8765
-python app/launcher.py 9000     # 指定端口（被占用会自动往后挪）
+python app/launcher.py            # 桌面窗口（默认）：无地址栏，任务栏有自己的图标
+python app/launcher.py 9000       # 指定端口（被占用会自动往后挪）
+python app/launcher.py --browser  # 浏览器版（不依赖 pywebview，兜底用）
+python app/launcher.py --serve    # 只起服务不开界面（排查 / 自检）
 ```
 
-**为什么是「本地服务 + 浏览器」而不是 Electron**：这台机器 pip 装不了 PySide6/PyQt，
-tkinter 又没有能流畅播放视频的控件。浏览器原生 `<video>` 是唯一零依赖、能 60fps 预览的
-方案；代价是放不进原生窗口、没有 GPU 合成预览（见文末限制）。
+**为什么是「本地服务 + 原生窗口」而不是 Electron**：窗口用 pywebview 套系统的
+WebView2（Edge 内核），包体只多几 MB，里面的界面还是那份零依赖的 `index.html`；
+而 `<video>` 是所有方案里唯一能零依赖 60fps 预览 1080p HEVC 的播放器。
+Electron 自己带一整个 Chromium（约 150 MB）且要 Node 工具链，成本全花在同一件事上。
+浏览器模式（`--browser`）一直保留：pywebview 没装、WebView2 缺失、或者窗口建不起来时
+launcher 会自动退过去，功能完全一致。
+
+### 桌面窗口（P5）
+
+| 项 | 行为 |
+|---|---|
+| 窗口 | 1280×820 起（按屏幕 90% 夹），最小 1024×680 —— 再小就挤不下「250 + 1fr + 280」三栏 |
+| 图标 | 标题栏与任务栏都用 `app/web/icon.ico`（16/24/32/48/64/128/256 多尺寸） |
+| 依赖 | 系统 WebView2 运行时（Win11 与新版 Win10 自带）；源码运行另需 `pip install pywebview` |
+| 关窗 | 先让录制子进程优雅收尾（写 stdin 换行 → 给 ffmpeg 发 `q` 并写完文件尾），超时才 `taskkill /T` 连 ffmpeg 孙进程一起杀；再关 HTTP 服务，最后进程退出 |
+| 失败 | 缺 pywebview / 缺 WebView2 / 端口占不上 / 窗口异常 → 弹原生消息框写原因，并追加到 `desktop-error.log`；窗口层不可用时自动回退浏览器模式 |
+| 控制台 | 打包版保留控制台但启动即隐藏（`--windowed` 会让 `tools/*.py` 子进程的 stdout 变成 `None`，界面上的采集/渲染日志就全丢了） |
+
+实测（本机 Win10 19045）：窗口 1.5 s 出现；录制中直接点 X → 2.8 s 退出，
+`ssr_capture` 与 ffmpeg 均无残留，项目 `project.json` + `video.mkv` 完整封好。
 
 界面能力：
 
@@ -500,6 +527,9 @@ dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同�
   SmartScreen 拦一次（「更多信息 → 仍要运行」）。签名要证书，不在本工程范围内。
   包体大是因为内置了完整 ffmpeg/ffprobe（各 ~213 MB，含全部硬件编码器）；
   不想要就用 `build_dist.py --no-ffmpeg`，要求目标机 PATH 里有 ffmpeg。
+- **桌面窗口依赖系统 WebView2**：Win11 与装了新版 Edge 的 Win10 自带；没有时装一次
+  （`WebView2 依赖说明.md` 里有链接），或者直接用 `浏览器模式.cmd`。源码运行还需要
+  `pip install pywebview`——装不上不影响浏览器模式。
 - 未做：HDR、窗口级录制、GPU 纹理零拷贝、GPU 侧动态模糊。
 
 ---
@@ -513,7 +543,7 @@ dshow 打开设备约 100 ms，ddagrab 冷启动约 900–1000 ms，所以"同�
 | **P2** ✅ | autozoom：兴趣点 → 段生成 → 迟滞 → 临界阻尼弹簧；`--selftest` 断言零过冲 | 合成场景 5 段、焦点误差中位 0.06（视口短边为单位）、光标 100% 在视口内、无越界 |
 | **P3** ✅ | 编辑器：本地服务 + 单文件 Web UI（录制 / scrub / 拖焦点框 / 拖段两端改时长 / 取景比例 / undo-redo / 参数落盘 / 出片） | 焦点框可拖、比例与画布互不影响、参数刷新不丢、撤销可逆 |
 | **P4** ✅ | 音频双轨（采集 / 对齐 / 混音 / 降噪）+ 4K 硬编导出 | 4K60 硬编 0.98× 实时 ✅；4K 端到端合成 0.11×（未达 0.8×，需 GPU 合成） |
-| **P5** ✅ | GPU 合成管线（4K）、动态模糊、免安装分发包 | 4K 合成 0.06× → **0.33×（5.9×）** ✅；模糊静止帧逐位相同 ✅；打包版自检通过 ✅ |
+| **P5** ✅ | GPU 合成管线（4K）、动态模糊、免安装分发包、桌面窗口（pywebview + WebView2） | 4K 合成 0.06× → **0.33×（5.9×）** ✅；模糊静止帧逐位相同 ✅；打包版自检通过 ✅；录制中点 X 退出 2.8 s 无孤儿进程 ✅ |
 | P6 | 实时合成预览（GPU 预览）、背景库、崩溃恢复、签名 | 可发给 10 个用户 |
 
 ### 渲染性能实测（1920×1080 输出，1579×888 内容区）

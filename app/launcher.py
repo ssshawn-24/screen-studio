@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""launcher —— 双击入口：起本地服务并自动打开浏览器。
+"""launcher —— 双击入口：起本地服务并打开界面。
 
 用法：
-    python app/launcher.py            # 默认 127.0.0.1:8765
+    python app/launcher.py            # 桌面窗口（pywebview + WebView2）
     python app/launcher.py 9000       # 指定端口
+    python app/launcher.py --browser  # 浏览器兜底（不依赖任何第三方包）
+    python app/launcher.py --serve    # 只起服务，不开界面（排查/自检用）
     screen-studio.exe --run tools/xxx.py args...   # 打包后：当一个解释器用
 
 为什么要 `--run`：打包成 exe 之后 `sys.executable` 是 exe 自己，不能拿它去跑
 `tools/render.py`。所以同一个 exe 兼作解释器：`--run <脚本>` 就用 runpy 把那个
 脚本当 `__main__` 执行（脚本目录要自己塞进 sys.path，run_path 不代劳）。
 
-为什么是「本地服务 + 浏览器」而不是原生窗口：这台机器 pip 装不了 PySide6/PyQt
-（PyPI 可达但 pip 卡在沙箱文件操作上），而 tkinter 又没有能流畅播放视频的控件。
-浏览器原生 <video> 是唯一能 60fps 预览且零依赖的方案。
+为什么默认是桌面窗口、浏览器只是兜底：前者双击就进、有任务栏图标、没有地址栏；
+但 WebView2 运行时不是每台机器都装齐，所以 `--browser` 那条路必须一直能走，
+launcher 在窗口层不可用时会自动退过去（见 app/desktop.py 的 NEEDS_BROWSER）。
+两条路跑的是同一个 server.py + app/web/index.html，不存在功能差异。
 """
 
 from __future__ import annotations
@@ -73,7 +76,9 @@ from server import serve  # noqa: E402
 def free_port(preferred: int) -> int:
     for p in [preferred] + list(range(preferred + 1, preferred + 20)):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # 不能设 SO_REUSEADDR：Windows 上它允许两个 socket 绑同一个端口，
+            # 于是"探测是否有空位"永远返回成功，第二份实例会跟第一份抢同一个
+            # 端口的请求——录制就记到别人家的服务里去了。裸 bind 才判得准。
             try:
                 s.bind(("127.0.0.1", p))
                 return p
@@ -82,14 +87,25 @@ def free_port(preferred: int) -> int:
     raise SystemExit(f"{preferred}~{preferred+19} 全部被占用，换一个端口再试")
 
 
-def main() -> int:
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-    port = free_port(port)
+def serve_only(port: int) -> int:
+    """只起服务不开界面：打包自检、远程调试、给别的机器探活都用它。"""
+    httpd = serve("127.0.0.1", port)
+    print(f"http://127.0.0.1:{port}/", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+def browser_main(port: int) -> int:
     httpd = serve("127.0.0.1", port)
     url = f"http://127.0.0.1:{port}/"
 
     print("=" * 56)
-    print("  screen-studio")
+    print("  screen-studio （浏览器模式）")
     print(f"  界面地址: {url}")
     print("  关闭本窗口即停止服务")
     print("=" * 56)
@@ -106,7 +122,27 @@ def main() -> int:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止")
+    finally:
+        httpd.server_close()
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    flags = {a.lower() for a in args if a.startswith("--")}
+    rest = [a for a in args if not a.startswith("--")]
+    port = int(rest[0]) if rest else 8765
+    port = free_port(port)
+
+    if "--serve" in flags:
+        return serve_only(port)
+    if "--browser" not in flags:
+        import desktop
+        rc = desktop.run(port)
+        if rc != desktop.NEEDS_BROWSER:
+            return rc
+        print("\n[launcher] 桌面窗口不可用，自动回退浏览器方式 …", flush=True)
+    return browser_main(port)
 
 
 if __name__ == "__main__":
