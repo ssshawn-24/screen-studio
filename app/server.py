@@ -85,6 +85,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        # 界面是单文件、改完就刷：不能让它被浏览器缓存，否则改了 UI 还看到旧页面
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
         self.wfile.write(data)
 
@@ -266,7 +268,8 @@ class Handler(BaseHTTPRequestHandler):
                 if p == "/api/zoom/move":
                     return self._edit(proj, lambda d: d.move_segment(
                         int(body.get("index", -1)), body.get("cx"),
-                        body.get("cy"), body.get("scale")))
+                        body.get("cy"), body.get("scale"),
+                        body.get("t0"), body.get("t1")))
                 if p == "/api/zoom/add":
                     cx = body.get("cx")
                     cy = body.get("cy")

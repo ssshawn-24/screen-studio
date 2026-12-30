@@ -8,6 +8,11 @@
     -> ffmpeg 编码 (NVENC)
     -> 有音轨时：按各自 t0 锚点 atrim/adelay -> 音量/降噪 -> amix -> AAC
 
+记住三个比例是三件不同的事（详见 README §5）：
+    zoom.json.aspect   取景比例，决定每帧裁多大一块（视口 = fit / scale）
+    settings.canvas    画布分辨率，只是外框；留空则按取景比例推一个
+    fit                以取景比例能塞进源画面的最大矩形，内容区按它排版
+
 性能设计（这里是本文件的核心，不是附注）：
   1. **背景 + 阴影一次性烘焙**：阴影只依赖固定的圆角形状，与内容无关，
      所以背景+阴影合成一次成 uint8 buffer，每帧直接复用，省掉整画布 alpha_composite。
@@ -40,6 +45,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 import audio
+import autozoom
 import cursorfx
 import encoders
 
@@ -185,11 +191,13 @@ def compose_fast(ctx: ComposeCtx, content) -> np.ndarray:
 
 
 def compose_legacy(src, zf, mask, cw, ch, ox, oy, bg, shadow, margin, sh_dy,
-                   cur=None, pulses=()):
+                   cur=None, pulses=(), fit=(None, None)):
     _t, cx, cy, scale = zf
     sw, sh = src.size
-    vw = sw / scale
-    vh = sh / scale
+    fit_w = sw if fit[0] is None else fit[0]
+    fit_h = sh if fit[1] is None else fit[1]
+    vw = fit_w / scale
+    vh = fit_h / scale
     cx = min(max(cx, vw / 2.0), sw - vw / 2.0)
     cy = min(max(cy, vh / 2.0), sh - vh / 2.0)
     box = (cx - vw / 2.0, cy - vh / 2.0, cx + vw / 2.0, cy + vh / 2.0)
@@ -225,13 +233,20 @@ def compose_legacy(src, zf, mask, cw, ch, ox, oy, bg, shadow, margin, sh_dy,
 # --------------------------------------------------------------------------
 
 
-def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses) -> tuple:
+def render_content(src: Image.Image, zf, cw: int, ch: int, cur, pulses,
+                   fit=(None, None)) -> tuple:
     """返回 (RGB content_image, box)。用 RGB 而非 RGBA：解码省 25% 管道带宽，
-    且圆角靠四角混合完成，不需要整图 alpha 通道。"""
+    且圆角靠四角混合完成，不需要整图 alpha 通道。
+
+    `fit` 是取景比例下能塞进源画面的最大矩形（autozoom.fit_size），视口尺寸
+    = fit / scale。缺省等于源画面，即旧的"取景跟随录制"行为。
+    """
     _t, cx, cy, scale = zf
     sw, sh = src.size
-    vw = sw / scale
-    vh = sh / scale
+    fit_w = sw if fit[0] is None else fit[0]
+    fit_h = sh if fit[1] is None else fit[1]
+    vw = fit_w / scale
+    vh = fit_h / scale
     cx = min(max(cx, vw / 2.0), sw - vw / 2.0)
     cy = min(max(cy, vh / 2.0), sh - vh / 2.0)
     box = (cx - vw / 2.0, cy - vh / 2.0, cx + vw / 2.0, cy + vh / 2.0)
@@ -354,16 +369,6 @@ def run_parallel(a, total: int, out: str, enc_name: str = "hevc_nvenc") -> int:
 # --------------------------------------------------------------------------
 
 
-def content_rect(cw: int, ch: int, src_w: int, src_h: int, pad: int) -> tuple:
-    """内容区的 (w, h, ox, oy)：与画布同比例、居中、四周留 pad。CPU/GPU 两条路径共用。"""
-    w = cw - 2 * pad
-    h = int(round(w * src_h / src_w))
-    if h > ch - 2 * pad:
-        h = ch - 2 * pad
-        w = int(round(h * src_w / src_h))
-    return w, h, (cw - w) // 2, (ch - h) // 2
-
-
 def motion_blur_cfg(settings: dict) -> tuple[bool, float]:
     """settings.motionBlur 既接受布尔（P3 占位就是这么写的），也接受 {enabled,strength}。"""
     mb = settings.get("motionBlur", False)
@@ -379,7 +384,8 @@ def motion_blur_cfg(settings: dict) -> tuple[bool, float]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("proj")
-    ap.add_argument("--canvas", default=None, help="输出画布，默认用录制分辨率")
+    ap.add_argument("--canvas", default=None,
+                    help="输出画布 WxH，默认按取景比例推（短边沿用录制短边）")
     ap.add_argument("--padding", type=int, default=None)
     ap.add_argument("--radius", type=int, default=None)
     ap.add_argument("--bg-from", default=None)
@@ -418,13 +424,20 @@ def main() -> int:
     vs = rec["source"]["virtualScreen"]
     src_w, src_h = vs["w"], vs["h"]
 
-    # 画布：命令行 > project.json settings.canvas > 录制分辨率
+    # 取景比例：zoom.json 是自描述的（autozoom / 编辑器都会写），缺省跟随录制分辨率。
+    # 它只决定"每帧裁多大一块"，与画布完全解耦：画布可以横屏，取景可以竖屏。
+    aw, ah = autozoom.parse_aspect(zoom.get("aspect"))
+    if not aw or not ah:
+        aw, ah = float(src_w), float(src_h)
+    fit_w, fit_h = autozoom.fit_size(src_w, src_h, aw, ah)
+
+    # 画布：命令行 > project.json settings.canvas > 按取景比例推出的默认值
     # （界面把"输出画布"也写进了 settings，这样刷新页面不会丢）
     canvas = a.canvas or settings.get("canvas") or ""
     if canvas:
         cw0, ch0 = (int(v) for v in canvas.lower().split("x"))
     else:
-        cw0, ch0 = src_w, src_h
+        cw0, ch0 = autozoom.canvas_size(src_w, src_h, fit_w, fit_h)
     a.canvas = canvas or None          # 分段并行的子进程要拿到同一个值
     pad = a.padding if a.padding is not None else settings.get("padding", 96)
     radius = a.radius if a.radius is not None else settings.get("radius", 24)
@@ -432,7 +445,9 @@ def main() -> int:
     bg_from = a.bg_from or bgc.get("from", "#1a1a2e")
     bg_to = a.bg_to or bgc.get("to", "#0f3460")
 
-    content_w, content_h, ox, oy = content_rect(cw0, ch0, src_w, src_h, pad)
+    # 内容区跟**取景比例**排版（不是画布比例）：画布 1920×1080 + 取景 4:3 时
+    # 内容区就是 4:3（1440×1080），左右露背景。取景 = 源比例时与旧版一致。
+    content_w, content_h, ox, oy = autozoom.content_rect(cw0, ch0, fit_w / fit_h, pad)
 
     frames = zoom["frames"]
     video = os.path.join(media, "video.mkv")
@@ -494,6 +509,7 @@ def main() -> int:
                 "video_t0_us": rec.get("videoT0Us") or rec.get("captureStartUs") or 0,
                 "geo": {"src_w": src_w, "src_h": src_h, "cw": cw0, "ch": ch0,
                         "content_w": content_w, "content_h": content_h,
+                        "fit_w": fit_w, "fit_h": fit_h,
                         "ox": ox, "oy": oy},
             })
             if rc != 2:
@@ -555,7 +571,9 @@ def main() -> int:
                            bufsize=content_w * 4 * 4)
 
     n_workers = a.threads if a.threads > 0 else min(4, os.cpu_count() or 2)
-    print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  内容 {content_w}x{content_h}  "
+    print(f"渲染: {src_w}x{src_h} -> {cw0}x{ch0}  "
+          f"取景 {aw:g}:{ah:g}（fit {fit_w:.0f}x{fit_h:.0f}）"
+          f"  内容 {content_w}x{content_h}  "
           f"pad {pad}  radius {radius}  帧 {start}..{start + limit}  "
           f"路径 {'legacy' if a.legacy else 'fast'}  合成线程 {n_workers}"
           f"{'  动态模糊 %.2f' % mb_strength if mb_on else ''}")
@@ -594,7 +612,7 @@ def main() -> int:
             return 0.0, 0.0
         _t1, cx1, cy1, sc1 = frames[min(i, len(frames) - 1)]
         _t0, cx0, cy0, _sc0 = frames[max(0, i - 1)]
-        k = content_w / (src_w / sc1) * 0.25 * mb_strength
+        k = content_w / (fit_w / sc1) * 0.25 * mb_strength
         dx, dy = -(cx1 - cx0) * k, -(cy1 - cy0) * k
         step = max(abs(dx), abs(dy))
         if step > 12.0:
@@ -607,7 +625,8 @@ def main() -> int:
         zf = frames[min(i, len(frames) - 1)]
         cur = track[i] if i < len(track) else (track[-1] if track else None)
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
-        content, _box = render_content(src, zf, content_w, content_h, cur, pulses)
+        content, _box = render_content(src, zf, content_w, content_h, cur, pulses,
+                                       (fit_w, fit_h))
         if mb_on:
             content = get_mb().apply(np.asarray(content), *mb_step(i))
         return compose_fast(get_ctx(), content).tobytes()
@@ -619,7 +638,8 @@ def main() -> int:
         cur = track[i] if i < len(track) else (track[-1] if track else None)
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
         canvas = compose_legacy(src, zf, mask, content_w, content_h, ox, oy,
-                                bg, shadow, margin, sh_dy, cur=cur, pulses=pulses)
+                                bg, shadow, margin, sh_dy, cur=cur, pulses=pulses,
+                                fit=(fit_w, fit_h))
         return canvas.convert("RGB").tobytes()
 
     work = work_legacy if a.legacy else work_fast

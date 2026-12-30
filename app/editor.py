@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sys
 import threading
@@ -33,7 +34,7 @@ if str(TOOLS) not in sys.path:           # autozoom 与 render 同目录，直�
 import autozoom  # noqa: E402
 
 MAX_HISTORY = 64
-MIN_SCALE, MAX_SCALE = 1.0, 3.0
+MIN_SCALE = 1.0
 MIN_SEG, MAX_SEG = 0.2, 600.0            # 单段时长的合理区间（秒）
 DEFAULT_NEW_SCALE = 1.8
 
@@ -51,6 +52,13 @@ def _hex(v, fallback: str) -> str:
         except ValueError:
             pass
     return fallback
+
+
+def _aspect_str(a) -> str:
+    """[4, 3] -> '4:3'；None/空 -> ''（跟随录制分辨率）。"""
+    if not a:
+        return ""
+    return f"{a[0]:g}:{a[1]:g}"
 
 
 def _write_json(path: Path, obj, indent: int | None) -> None:
@@ -120,6 +128,12 @@ class Doc:
         self.w, self.h = int(vs["w"]), int(vs["h"])
         self.duration = max(0.0, rec.get("durationUs", 0) / 1e6)
 
+        # 取景比例是**用户设置**，落在 project.json settings.zoom.aspect；
+        # 空 = 跟随录制分辨率。zoom.json 里的副本给渲染器用；命令行
+        # （autozoom.py --aspect 9:16）只改 zoom.json，这里要认它，否则
+        # 刷新一次页面就被编辑器按源比例覆写回去。
+        raw = ((self.pj.get("settings") or {}).get("zoom") or {}).get("aspect")
+
         if self.zoom_path.exists():
             try:
                 self.zoom = json.loads(self.zoom_path.read_text(encoding="utf-8"))
@@ -127,6 +141,14 @@ class Doc:
                 self.zoom = {}
         else:
             self.zoom = {}
+        if raw is None:
+            zw, zh = autozoom.parse_aspect(self.zoom.get("aspect"))
+            if zw and zh and abs(zw / zh - self.w / self.h) > 1e-3:
+                raw = [zw, zh]
+        aw, ah = autozoom.parse_aspect(raw)
+        self.aspect = [aw, ah] if aw and ah else None
+        self.fit_w, self.fit_h = autozoom.fit_size(self.w, self.h, aw, ah)
+        self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
         self.zoom.setdefault("fps", 60)
         self.zoom.setdefault("durationUs", int(self.duration * 1e6))
         self.zoom.setdefault("width", self.w)
@@ -171,13 +193,16 @@ class Doc:
         if self.duration <= 0:
             frames = []
         else:
-            track = autozoom.spring_track(self.segments, self.duration, self.w, self.h)
+            track = autozoom.spring_track(self.segments, self.duration,
+                                          self.w, self.h, self.fit_w, self.fit_h)
             frames = autozoom.sample_track(track, self.duration, fps)
         self.zoom.update({
             "fps": fps,
             "durationUs": int(self.duration * 1e6),
             "width": self.w,
             "height": self.h,
+            # 取景比例写成用户选的那个比值；跟随录制时就是源画面比例
+            "aspect": list(self.aspect) if self.aspect else [self.w, self.h],
             "segments": self.segments,
             "frames": frames,
         })
@@ -218,10 +243,26 @@ class Doc:
             "bgFrom": _hex(bg.get("from"), "#1a1a2e"),
             "bgTo": _hex(bg.get("to"), "#0f3460"),
             "canvas": str(s.get("canvas") or ""),
+            "aspect": _aspect_str(self.aspect),
             "motionBlur": mb_on,
             "blurStrength": mb_strength,
             "audio": _audio_ui(s.get("audio")),
         }
+
+    def frame_geom(self) -> tuple[list[int], list[int]]:
+        """(画布 [w,h], 内容区 [w,h,ox,oy])：取景比例排版，供界面直接显示。"""
+        s = self.pj.get("settings", {}) or {}
+        pad = int(_clamp(int(s.get("padding", 96)), 0, 400))
+        canvas = str(s.get("canvas") or "")
+        if canvas:
+            try:
+                cw, ch = (int(v) for v in canvas.lower().split("x"))
+            except ValueError:
+                cw, ch = autozoom.canvas_size(self.w, self.h, self.fit_w, self.fit_h)
+        else:
+            cw, ch = autozoom.canvas_size(self.w, self.h, self.fit_w, self.fit_h)
+        rect = autozoom.content_rect(cw, ch, self.fit_w / self.fit_h, pad)
+        return [cw, ch], [int(v) for v in rect]
 
     def state(self, with_frames: bool = True) -> dict:
         zoom = self.zoom
@@ -229,6 +270,7 @@ class Doc:
             zoom = {k: v for k, v in zoom.items() if k != "frames"}
         rec = self.pj["recordings"][0]
         tracks = ((rec.get("audio") or {}).get("tracks") or [])
+        canvas, content = self.frame_geom()
         return {
             "settings": self.ui_settings(),
             "segments": self.segments,
@@ -236,6 +278,14 @@ class Doc:
             "durationUs": int(self.duration * 1e6),
             "width": self.w,
             "height": self.h,
+            # 取景相关的派生量都由后端算好，前端不要再自己推一套（两套算法必然漂移）
+            "aspect": _aspect_str(self.aspect),
+            "fitW": round(self.fit_w, 3),
+            "fitH": round(self.fit_h, 3),
+            "minScale": MIN_SCALE,
+            "maxScale": round(self.max_scale, 4),
+            "canvas": canvas,
+            "content": content,
             "audioTracks": [{
                 "kind": t.get("kind", ""),
                 "device": t.get("device", ""),
@@ -269,6 +319,7 @@ class Doc:
             "bgFrom": _hex(patch.get("bgFrom"), cur["bgFrom"]),
             "bgTo": _hex(patch.get("bgTo"), cur["bgTo"]),
             "canvas": str(patch.get("canvas", cur["canvas"]) or ""),
+            "aspect": _aspect_str(autozoom.parse_aspect(patch.get("aspect", cur["aspect"]))),
             "motionBlur": bool(patch.get("motionBlur", cur["motionBlur"])),
             "blurStrength": round(_clamp(float(patch.get("blurStrength",
                                                         cur["blurStrength"])), 0.0, 1.0), 2),
@@ -287,6 +338,13 @@ class Doc:
             s["canvas"] = new["canvas"]
         else:
             s.pop("canvas", None)
+        if new["aspect"] != cur["aspect"]:
+            self._set_aspect(new["aspect"])
+        zoom_s = s.setdefault("zoom", {})
+        if self.aspect:
+            zoom_s["aspect"] = self.aspect
+        else:
+            s.pop("zoom", None)
         # motionBlur 落盘成对象：布尔形式是 P3 的占位，读的时候两种都认
         s["motionBlur"] = {"enabled": new["motionBlur"],
                            "strength": new["blurStrength"]}
@@ -294,21 +352,45 @@ class Doc:
         self._persist()
         return True
 
+    def _set_aspect(self, spec: str) -> None:
+        """换取景比例：保持"看到的源图面积"不变，重新钳制所有段。
+
+        用面积换算（scale ∝ 1/sqrt(fit_w*fit_h)）而不是宽度：换比例只该改
+        窗口形状，不该顺带推近/拉远。面积法还能原路返回——4:3 → 9:16 → 4:3
+        拖回来的倍率和一开始一致；按宽度换算会在竖屏里被 1.0 钳住，回不去。
+        """
+        aw, ah = autozoom.parse_aspect(spec)
+        old_area = max(self.fit_w * self.fit_h, 1e-6)
+        self.aspect = [aw, ah] if aw and ah else None
+        self.fit_w, self.fit_h = autozoom.fit_size(self.w, self.h, aw, ah)
+        self.max_scale = autozoom.max_scale_for(self.fit_w, self.fit_h)
+        k = math.sqrt((self.fit_w * self.fit_h) / old_area)
+        for seg in self.segments:
+            ncx, ncy, nsc = self._normalize(seg["cx"], seg["cy"], seg["scale"] * k)
+            seg.update({"cx": ncx, "cy": ncy, "scale": nsc})
+
     # -- 写：焦点框 --------------------------------------------------------
 
     def _seg_bounds(self, scale: float) -> tuple[float, float]:
+        """视口半宽/半高：视口 = fit / scale，所以这里跟取景比例走。"""
         k = 2.0 * max(scale, 1e-6)
-        return self.w / k, self.h / k
+        return self.fit_w / k, self.fit_h / k
 
     def _normalize(self, cx: float, cy: float, scale: float) -> tuple[float, float, float]:
         """把中心点钳到"视口不越界"的范围内——与 render.py / spring_track 的钳制一致。"""
-        scale = round(_clamp(float(scale), MIN_SCALE, MAX_SCALE), 4)
+        scale = round(_clamp(float(scale), MIN_SCALE, self.max_scale), 4)
         half_w, half_h = self._seg_bounds(scale)
         cx = round(_clamp(float(cx), half_w, self.w - half_w), 2)
         cy = round(_clamp(float(cy), half_h, self.h - half_h), 2)
         return cx, cy, scale
 
-    def move_segment(self, idx: int, cx=None, cy=None, scale=None) -> bool:
+    def move_segment(self, idx: int, cx=None, cy=None, scale=None,
+                     t0=None, t1=None) -> bool:
+        """改一段的中心/倍率，也可以只改起止时间（时间轴拖段边缘）。
+
+        时间只允许在本段与邻居之间伸缩，不允许穿越邻居：否则段的顺序会变，
+        前端持有的 index 立刻失效，撤销之后选中的也是另一个段。
+        """
         if not (0 <= idx < len(self.segments)):
             return False
         seg = self.segments[idx]
@@ -317,10 +399,17 @@ class Doc:
             seg["cy"] if cy is None else cy,
             seg["scale"] if scale is None else scale,
         )
-        if (ncx, ncy, nsc) == (seg["cx"], seg["cy"], seg["scale"]):
+        lo = self.segments[idx - 1]["t1"] if idx > 0 else 0.0
+        hi = self.segments[idx + 1]["t0"] if idx + 1 < len(self.segments) else self.duration
+        nt0 = round(_clamp(float(seg["t0"] if t0 is None else t0),
+                           lo, max(lo, hi - MIN_SEG)), 3)
+        nt1 = round(_clamp(float(seg["t1"] if t1 is None else t1),
+                           nt0 + MIN_SEG, max(nt0 + MIN_SEG, hi)), 3)
+        if (ncx, ncy, nsc, nt0, nt1) == (seg["cx"], seg["cy"], seg["scale"],
+                                         seg["t0"], seg["t1"]):
             return False
         self._push()
-        seg.update({"cx": ncx, "cy": ncy, "scale": nsc})
+        seg.update({"cx": ncx, "cy": ncy, "scale": nsc, "t0": nt0, "t1": nt1})
         self._persist()
         return True
 
@@ -330,7 +419,7 @@ class Doc:
         span = _clamp(float(span), MIN_SEG, MAX_SEG)
         t0 = max(0.0, t - span * 0.4)
         t1 = min(self.duration, max(t0 + MIN_SEG, t + span * 0.6))
-        ncx, ncy, nsc = self._normalize(cx, cy, scale)
+        ncx, ncy, nsc = self._normalize(cx, cy, min(scale, self.max_scale))
         seg = {"t0": round(t0, 3), "t1": round(t1, 3),
                "cx": ncx, "cy": ncy, "scale": nsc, "hits": 1, "manual": True}
         self._push()

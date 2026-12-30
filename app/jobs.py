@@ -36,7 +36,9 @@ def tool_cmd(script: str) -> list[str]:
     """跑 tools/ 下某个脚本的命令行前缀。源码运行用当前解释器，打包后用自身 exe。"""
     if FROZEN:
         return [sys.executable, "--run", script]
-    return [sys.executable, script]
+    # -u：子进程 stdout 被管道接走时默认块缓冲，进度和 traceback 会憋到退出才吐，
+    # 界面上就是"录制中一直没日志 / 失败了看不见原因"。
+    return [sys.executable, "-u", script]
 
 
 FRAME_RE = re.compile(r"(\d+)/(\d+)\s+frames")
@@ -117,6 +119,9 @@ class Task:
 
     def snapshot(self) -> dict:
         with self._lock:
+            # 跑着的时候只回最近几行省带宽；结束（尤其失败）时多回一些，
+            # 否则子进程的 traceback 恰好被截掉，界面上只剩一句没用的退出码。
+            tail = self.log[-12:] if self.state == "running" else self.log[-40:]
             return {
                 "kind": self.kind,
                 "label": self.label,
@@ -127,8 +132,17 @@ class Task:
                 "totalFrames": self.total_frames,
                 "error": self.error,
                 "elapsed": round((self.ended or time.time()) - self.started, 1),
-                "logTail": self.log[-12:],
+                "logTail": tail,
             }
+
+    def tail(self, n: int) -> list[str]:
+        with self._lock:
+            return self.log[-n:]
+
+    def fail(self, msg: str) -> None:
+        with self._lock:
+            self.state = "error"
+            self.error = msg
 
 
 class Manager:
@@ -242,8 +256,13 @@ class Manager:
     # -- 执行 -------------------------------------------------------------
 
     def _run(self, task: Task, cmd: list[str], interactive: bool) -> None:
-        task.state = "running"
-        task.log.append("$ " + " ".join(cmd))
+        with task._lock:
+            task.state = "running"
+        task.push("$ " + " ".join(cmd))
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        # 子进程 stdout 是管道，Windows 默认按 GBK 写，这里按 UTF-8 解码就是乱码
+        env["PYTHONIOENCODING"] = "utf-8"
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -255,6 +274,7 @@ class Manager:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                env=env,
             )
             task.proc = proc
             assert proc.stdout is not None
@@ -264,13 +284,20 @@ class Manager:
                     task.push(line)
             rc = proc.wait()
             if rc == 0:
-                task.state = "done"
-                task.progress = 1.0
+                with task._lock:
+                    task.state = "done"
+                    task.progress = 1.0
             else:
-                task.state = "error"
-                task.error = (task.log[-1] if task.log else "") + f" (exit {rc})"
+                task.fail(self._error_text(task, rc))
         except Exception as e:                      # noqa: BLE001
-            task.state = "error"
-            task.error = f"{type(e).__name__}: {e}"
+            task.fail(f"{type(e).__name__}: {e}")
         finally:
             task.ended = time.time()
+            task.proc = None
+
+    @staticmethod
+    def _error_text(task: Task, rc: int) -> str:
+        """子进程非零退出时，把最后几行输出当成原因带出去（界面要能直接看见）。"""
+        lines = [ln for ln in task.tail(40)[1:] if ln.strip()][-8:]
+        detail = "\n".join(lines)
+        return f"退出码 {rc}\n{detail}" if detail else f"退出码 {rc}"

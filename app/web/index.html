@@ -100,7 +100,14 @@
   #segs { position: absolute; inset: 2px 0 auto 0; height: 26px; }
   .seg { position: absolute; top: 0; height: 22px; background: #2c3f63; border: 1px solid #4c8dff;
          border-radius: 4px; font-size: 10px; line-height: 20px; color: #cfe0ff;
-         text-align: center; overflow: hidden; cursor: pointer; }
+         text-align: center; overflow: hidden; cursor: pointer; touch-action: none; }
+  .seg::before, .seg::after {
+    content: ""; position: absolute; top: 0; bottom: 0; width: 5px;
+    background: #cfe0ff; opacity: 0; cursor: ew-resize;
+  }
+  .seg::before { left: 0; } .seg::after { right: 0; }
+  .seg:hover::before, .seg:hover::after { opacity: .55; }
+  .seg.sel::before, .seg.sel::after { opacity: .8; }
   .seg.sel { background: #3d5c94; border-color: #8ab4ff; }
   .seg:hover { background: #35507f; }
   #playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--rec);
@@ -163,15 +170,39 @@
     <div><label>背景 止</label><input id="bgTo" type="color" value="#0f3460"></div>
   </div>
   <div class="row">
-    <label>输出画布</label>
+    <label>取景比例 <span class="hint">（裁切窗口，与画布无关）</span></label>
+    <select id="aspect">
+      <option value="">跟随录制分辨率</option>
+      <option value="16:9">16:9 横屏</option>
+      <option value="3:2">3:2</option>
+      <option value="4:3">4:3</option>
+      <option value="1:1">1:1 方形</option>
+      <option value="4:5">4:5 竖屏</option>
+      <option value="3:4">3:4 竖屏</option>
+      <option value="9:16">9:16 竖屏</option>
+      <option value="21:9">21:9 宽银幕</option>
+      <option value="custom">自定义…</option>
+    </select>
+  </div>
+  <div class="row" id="aspectCustomRow" style="display:none">
+    <label>自定义比例（如 2.35:1）</label>
+    <input id="aspectCustom" placeholder="2.35:1">
+  </div>
+  <div class="row">
+    <label>输出画布 <span class="hint">（分辨率，独立于取景比例）</span></label>
     <select id="canvas">
-      <option value="">同录制分辨率</option>
-      <option value="3840x2160">3840×2160（4K）</option>
+      <option value="">跟随取景比例</option>
+      <option value="3840x2160">3840×2160（4K 横）</option>
       <option value="2560x1440">2560×1440</option>
       <option value="1920x1080">1920×1080</option>
       <option value="1280x720">1280×720（更快）</option>
+      <option value="2160x3840">2160×3840（4K 竖）</option>
+      <option value="1080x1920">1080×1920（竖屏）</option>
+      <option value="1080x1350">1080×1350（4:5）</option>
+      <option value="1080x1080">1080×1080（方形）</option>
     </select>
   </div>
+  <div id="frameInfo" class="hint" style="margin-bottom:8px"></div>
   <div class="row two">
     <label class="chk"><input id="mblur" type="checkbox">动态模糊</label>
     <div><label>强度 <span id="mbVal" class="mono"></span></label>
@@ -202,7 +233,7 @@
     <button id="btnDelSeg">删除</button>
   </div>
   <div class="row">
-    <label>当前段缩放倍率</label>
+    <label>当前段缩放倍率 <span id="segRange" class="mono"></span></label>
     <input id="segScale" type="number" step="0.05" min="1" max="3" value="1.8" disabled>
   </div>
 
@@ -228,7 +259,7 @@
     <span>时间轴</span>
     <span id="tlInfo" class="mono">—</span>
     <span class="sp"></span>
-    <span id="tlHint">拖动焦点框移动 · 拖角改倍率 · 双击新建段 · ← → 逐帧 · Ctrl+Z 撤销</span>
+    <span id="tlHint">拖动焦点框移动 · 拖角改倍率 · 拖段两端改时长 · 双击新建段 · ← → 逐帧 · Ctrl+Z 撤销</span>
   </div>
   <div id="ruler"></div>
   <div id="track">
@@ -332,7 +363,7 @@ async function loadDoc() {
 
 function applyDoc(st, syncInputs) {
   doc = st;
-  if (syncInputs) fillSettings();
+  if (syncInputs) fillSettings(); else updateFrameInfo();
   if (selSeg >= doc.segments.length) selSeg = -1;
   renderTimeline();
   paint();
@@ -349,6 +380,12 @@ function fillSettings() {
   $("bgFrom").value = s.bgFrom;
   $("bgTo").value = s.bgTo;
   $("canvas").value = s.canvas || "";
+  // 取景比例：预设里有的直接选中，否则落到"自定义"并填数值
+  const asp = s.aspect || "";
+  const isPreset = asp !== "" && [...$("aspect").options].some(o => o.value === asp);
+  $("aspect").value = asp === "" ? "" : (isPreset ? asp : "custom");
+  $("aspectCustomRow").style.display = $("aspect").value === "custom" ? "" : "none";
+  $("aspectCustom").value = asp !== "" && !isPreset ? asp : "";
   $("mblur").checked = !!s.motionBlur;
   $("mbStrength").value = s.blurStrength ?? 0.5;
   $("mbVal").textContent = Math.round(($("mbStrength").value) * 100) + "%";
@@ -360,6 +397,24 @@ function fillSettings() {
   $("micDenoise").checked = !!(a.mic || {}).denoise;
   $("micOffset").value = (a.mic || {}).offsetMs ?? 0;
   renderAudioInfo();
+  updateFrameInfo();
+}
+
+// 取景比例 / 画布 / 内容区的关系必须一眼能看见：它们是三件不同的事
+function updateFrameInfo() {
+  if (!doc) { $("frameInfo").textContent = ""; return; }
+  const [cw, ch] = doc.canvas || [doc.width, doc.height];
+  const [, , ox, oy] = doc.content || [cw, ch, 0, 0];
+  const iw = doc.content ? doc.content[0] : cw, ih = doc.content ? doc.content[1] : ch;
+  const bars = [];
+  if (ox > 0) bars.push(`左右各留 ${ox}px`);
+  if (oy > 0) bars.push(`上下各留 ${oy}px`);
+  $("frameInfo").innerHTML =
+    `取景 <b>${doc.aspect || "录制原比例"}</b> · 1× 窗口 ` +
+    `${Math.round(doc.fitW)}×${Math.round(doc.fitH)}<br>` +
+    `画布 ${cw}×${ch} · 内容 ${iw}×${ih}` +
+    (bars.length ? `（${bars.join("，")}）` : "") +
+    `<br>倍率 ${(doc.minScale || 1).toFixed(2)}–${(doc.maxScale || 2).toFixed(2)}×`;
 }
 
 function renderAudioInfo() {
@@ -404,18 +459,69 @@ function renderTimeline() {
     d.style.left = (s.t0 / Ds * 100) + "%";
     d.style.width = Math.max(0.6, (s.t1 - s.t0) / Ds * 100) + "%";
     d.textContent = s.scale.toFixed(2) + "×";
-    d.title = `${s.t0.toFixed(2)}s → ${s.t1.toFixed(2)}s  ${s.scale.toFixed(2)}×  (${Math.round(s.cx)}, ${Math.round(s.cy)})`;
-    d.onpointerdown = (e) => { e.stopPropagation(); };
-    d.onclick = (e) => {
-      e.stopPropagation();
+    d.title = `${s.t0.toFixed(2)}s → ${s.t1.toFixed(2)}s  ${s.scale.toFixed(2)}×  ` +
+      `(${Math.round(s.cx)}, ${Math.round(s.cy)})　拖两端改时长`;
+    segHandlers(d, i, s);
+    segs.appendChild(d);
+  });
+  paint();
+}
+
+// 段的左右边缘各留一条热区：拖它改起止时间。以前段时间只能"删了重建"，
+// 手调时长根本做不到——这是"手动操作别扭"里最难受的一条。
+// 拖动期间把 pointermove/up 挂到 window 上：鼠标滑出段外（段很窄时必然发生）
+// 也能继续跟手，松手一定收尾。
+let segDrag = null;
+
+function segHandlers(el, i, s) {
+  el.onpointerdown = (e) => {
+    if (!doc) return;
+    e.stopPropagation();
+    const r = el.getBoundingClientRect();
+    const zw = Math.min(9, Math.max(4, r.width / 3));
+    const edge = e.clientX - r.left <= zw ? "l"
+      : (r.right - e.clientX <= zw ? "r" : null);
+    if (!edge) {                                  // 段体：点一下选中并跳到段中
       selSeg = i;
       seek((s.t0 + s.t1) / 2);
       renderTimeline();
       updateSegPanel();
-    };
-    segs.appendChild(d);
-  });
-  paint();
+      return;
+    }
+    e.preventDefault();
+    segDrag = { i, edge, x0: e.clientX, t0: s.t0, t1: s.t1,
+                t0n: s.t0, t1n: s.t1, el };
+    el.setPointerCapture && el.setPointerCapture(e.pointerId);
+    window.addEventListener("pointermove", onSegMove);
+    window.addEventListener("pointerup", onSegUp, { once: true });
+  };
+}
+
+function onSegMove(e) {
+  if (!segDrag) return;
+  const Ds = D();
+  const trackW = $("track").getBoundingClientRect().width;
+  const dt = (e.clientX - segDrag.x0) / Math.max(1, trackW) * Ds;
+  let t0 = segDrag.t0, t1 = segDrag.t1;
+  if (segDrag.edge === "l") t0 = clamp(segDrag.t0 + dt, 0, segDrag.t1 - 0.2);
+  else t1 = clamp(segDrag.t1 + dt, segDrag.t0 + 0.2, Ds);
+  segDrag.t0n = t0; segDrag.t1n = t1;
+  segDrag.el.style.left = (t0 / Ds * 100) + "%";
+  segDrag.el.style.width = Math.max(0.6, (t1 - t0) / Ds * 100) + "%";
+  segDrag.el.textContent = `${t0.toFixed(2)}–${t1.toFixed(2)}s`;
+}
+
+async function onSegUp() {
+  const d = segDrag;
+  segDrag = null;
+  window.removeEventListener("pointermove", onSegMove);
+  if (!d) return;
+  const changed = Math.abs(d.t0n - d.t0) > 1e-3 || Math.abs(d.t1n - d.t1) > 1e-3;
+  if (!changed) { renderTimeline(); return; }
+  await post("/api/zoom/move", { proj, index: d.i, t0: d.t0n, t1: d.t1n });
+  selSeg = d.i;
+  renderTimeline();
+  updateSegPanel();
 }
 
 function paintPlayhead() {
@@ -456,9 +562,16 @@ function syncOverlay() {
   overlay.style.height = vr.height + "px";
 }
 
+// 视口尺寸 = fit / scale（fit 见 autozoom.fit_size，后端算好直接给）
+function fitWH() {
+  const W = doc.zoom.width, H = doc.zoom.height;
+  return [doc.fitW || W, doc.fitH || H];
+}
+
 function paintBox(cx, cy, scale, off) {
   const W = doc.zoom.width, H = doc.zoom.height;
-  const vw = W / scale, vh = H / scale;
+  const [fw, fh] = fitWH();
+  const vw = fw / scale, vh = fh / scale;
   const l = (cx - vw / 2) / W, t = (cy - vh / 2) / H;
   focusBox.style.left = (l * 100) + "%";
   focusBox.style.top = (t * 100) + "%";
@@ -495,15 +608,17 @@ focusBox.addEventListener("pointerdown", (e) => {
   const i = activeSeg(cur);
   const f = frameAt(cur);
   const rect = overlay.getBoundingClientRect();
-  const pxPerScreen = doc.zoom.width / Math.max(1, rect.width);
   drag = {
     handle: e.target.dataset.h || null,
     idx: i,
     cx: i >= 0 ? doc.segments[i].cx : f[1],
     cy: i >= 0 ? doc.segments[i].cy : f[2],
-    scale: i >= 0 ? doc.segments[i].scale : 1.8,
+    scale: i >= 0 ? doc.segments[i].scale
+                  : Math.min(1.8, doc.maxScale || 1.8),
     x0: e.clientX, y0: e.clientY,
-    px: pxPerScreen,
+    // 两个轴的换算率分开算：取景比例和源比例不同时，它们本来就不相等
+    pxX: doc.zoom.width / Math.max(1, rect.width),
+    pxY: doc.zoom.height / Math.max(1, rect.height),
     rect,
     moved: false,
   };
@@ -514,24 +629,24 @@ focusBox.addEventListener("pointerdown", (e) => {
 focusBox.addEventListener("pointermove", (e) => {
   if (!drag) return;
   const W = doc.zoom.width, H = doc.zoom.height;
+  const [fw, fh] = fitWH();
   if (!drag.moved && Math.abs(e.clientX - drag.x0) + Math.abs(e.clientY - drag.y0) < 2) return;
   drag.moved = true;
   setFocusDragVisual(true);
 
   if (drag.handle) {
-    // 角手柄：鼠标与中心的距离决定视口半宽/半高 → scale
+    // 角手柄：横向距离决定视口宽度 → scale。比例是锁死的（取景比例不因拖拽改变），
+    // 所以只用 x 轴计算：竖直方向交给比例去推，手感可预测。
     const mx = (e.clientX - drag.rect.left) / Math.max(1, drag.rect.width) * W;
-    const my = (e.clientY - drag.rect.top) / Math.max(1, drag.rect.height) * H;
-    const halfW = Math.max(30, Math.abs(mx - drag.cx));
-    const halfH = Math.max(30, Math.abs(my - drag.cy));
-    drag.scale = clamp(Math.max(W / (2 * halfW), H / (2 * halfH)), 1, 3);
+    const halfW = Math.max(24, Math.abs(mx - drag.cx));
+    drag.scale = clamp(fw / (2 * halfW), doc.minScale || 1, doc.maxScale || 3);
   } else {
-    drag.cx += (e.clientX - drag.x0) * drag.px;
-    drag.cy += (e.clientY - drag.y0) * drag.px;
+    drag.cx += (e.clientX - drag.x0) * drag.pxX;
+    drag.cy += (e.clientY - drag.y0) * drag.pxY;
     drag.x0 = e.clientX; drag.y0 = e.clientY;
   }
   // 本地钳制，和 editor._normalize 规则一致
-  const hw = W / (2 * drag.scale), hh = H / (2 * drag.scale);
+  const hw = fw / (2 * drag.scale), hh = fh / (2 * drag.scale);
   drag.cx = clamp(drag.cx, hw, W - hw);
   drag.cy = clamp(drag.cy, hh, H - hh);
   paint();
@@ -597,15 +712,23 @@ function updateSegPanel() {
     $("segInfo").textContent = "当前时间不在任何缩放段内（拖动画面或双击新建）";
     $("segScale").value = "";
     $("segScale").disabled = true;
+    $("segRange").textContent = "";
     $("btnDelSeg").disabled = true;
     return;
   }
   selSeg = i;
+  const [fw, fh] = fitWH();
+  const vw = Math.round(fw / seg.scale), vh = Math.round(fh / seg.scale);
   $("segInfo").innerHTML =
-    `段 ${i + 1}/${doc.segments.length} · ${seg.t0.toFixed(2)}s → ${seg.t1.toFixed(2)}s<br>` +
-    `中心 (${Math.round(seg.cx)}, ${Math.round(seg.cy)})`;
-  $("segScale").disabled = false;
-  $("segScale").value = seg.scale.toFixed(2);
+    `段 ${i + 1}/${doc.segments.length} · ${seg.t0.toFixed(2)}s → ${seg.t1.toFixed(2)}s` +
+    `（${(seg.t1 - seg.t0).toFixed(2)}s）<br>` +
+    `中心 (${Math.round(seg.cx)}, ${Math.round(seg.cy)}) · 窗口 ${vw}×${vh}`;
+  const el = $("segScale");
+  el.disabled = false;
+  el.min = doc.minScale || 1;
+  el.max = doc.maxScale || 3;
+  el.value = seg.scale.toFixed(2);
+  $("segRange").textContent = `${(+el.min).toFixed(2)}–${(+el.max).toFixed(2)}×`;
   $("btnDelSeg").disabled = false;
 }
 
@@ -636,11 +759,18 @@ $("segScale").onchange = async () => {
 };
 
 // 参数改动 → 立即写回 project.json（350ms 防抖，避免拖数字时刷几十次）
+function currentAspect() {
+  const v = $("aspect").value;
+  if (v === "custom") return ($("aspectCustom").value || "").trim();
+  return v;
+}
+
 function queueSettingsSave() {
   if (!doc) return;
   doc.settings = {
     padding: +$("padding").value, radius: +$("radius").value,
     bgFrom: $("bgFrom").value, bgTo: $("bgTo").value, canvas: $("canvas").value,
+    aspect: currentAspect(),
     motionBlur: $("mblur").checked, blurStrength: +$("mbStrength").value,
     audio: {
       system: { volume: +$("sysVol").value, muted: $("sysMute").checked },
@@ -655,17 +785,23 @@ function queueSettingsSave() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const r = await post("/api/settings", { proj, ...doc.settings });
-    if (r && r.settings) { doc.settings = r.settings; updateUndo(); }
+    // 取景比例会连带改 fit / 倍率上限 / segments 的 scale，必须整份重新同步
+    if (r && r.settings) { applyDoc(r, true); updateUndo(); }
     listSig = "";             // 成片过期标记会变
   }, 350);
 }
-["padding", "radius", "bgFrom", "bgTo", "canvas", "mblur", "mbStrength",
+["padding", "radius", "bgFrom", "bgTo", "canvas", "aspect", "aspectCustom",
+ "mblur", "mbStrength",
  "sysVol", "micVol", "sysMute", "micMute", "micDenoise", "micOffset"].forEach(id => {
   $(id).addEventListener("change", queueSettingsSave);
   $(id).addEventListener("input", () => {
     if (id === "mbStrength") $("mbVal").textContent =
       Math.round(+$("mbStrength").value * 100) + "%";
   });
+});
+$("aspect").addEventListener("change", () => {
+  $("aspectCustomRow").style.display = $("aspect").value === "custom" ? "" : "none";
+  if ($("aspect").value === "custom" && !$("aspectCustom").value) $("aspectCustom").focus();
 });
 
 // ---------------------------------------------------------------- 撤销
@@ -755,14 +891,24 @@ function renderStatus() {
       btnRec.textContent = "● 开始录制"; btnRec.className = "danger"; btnRec.disabled = true;
     }
   } else {
-    badge.className = "badge" + (t && t.state === "error" ? " err" : "");
-    badge.textContent = !t ? "就绪" : (t.state === "error" ? "失败" : "完成");
-    $("taskInfo").textContent = "";
+    const err = t && t.state === "error" ? (t.error || "未知错误") : "";
+    badge.className = "badge" + (err ? " err" : "");
+    badge.textContent = !t ? "就绪" : (err ? "失败" : "完成");
+    badge.title = err;
+    // 失败原因必须露在顶部状态栏，不能只躺在底部日志里（日志被滚动条埋掉时
+    // 用户看到的就是"点了录制、状态变失败、什么原因都没有"）。
+    $("taskInfo").textContent = err ? "失败：" + err.split("\n")[0] : "";
+    $("taskInfo").title = err;
     $("bar").style.width = t && t.state !== "error" ? "100%" : "0";
     btnRec.textContent = "● 开始录制"; btnRec.className = "danger"; btnRec.disabled = false;
   }
   setBusy(running);
-  if (t && t.logTail && t.logTail.length) $("log").textContent = t.logTail.join("\n");
+  if (t && t.state === "error") {
+    const tail = t.logTail && t.logTail.length ? "\n" + t.logTail.join("\n") : "";
+    $("log").textContent = "[失败] " + (t.error || "任务失败") + tail;
+  } else if (t && t.logTail && t.logTail.length) {
+    $("log").textContent = t.logTail.join("\n");
+  }
 
   // 任务从 running 变成别的：autozoom 改了 zoom.json，要重新载入
   const stateKey = t ? t.kind + ":" + t.state : "";

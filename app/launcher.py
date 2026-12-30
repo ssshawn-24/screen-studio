@@ -42,6 +42,16 @@ def _run_script(script: str, args: list[str]) -> int:
     if not p.is_file():
         print(f"找不到脚本: {p}", file=sys.stderr)
         return 2
+    # stdout/stderr 被 jobs.py 用管道读：块缓冲会让日志憋到进程退出才出现；
+    # 冻结后的 stdio 也不认 PYTHONIOENCODING（实测恒为 gbk），父进程按 UTF-8
+    # 解码就成乱码，所以管道场景统一改成 UTF-8 行缓冲。控制台直跑保持原样。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if not stream.isatty():
+                stream.reconfigure(line_buffering=True, encoding="utf-8",
+                                   errors="replace")
+        except Exception:
+            pass
     sys.path.insert(0, str(p.parent))
     sys.argv = [str(p)] + list(args)
     try:

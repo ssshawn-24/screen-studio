@@ -25,7 +25,6 @@ import subprocess
 import sys
 import threading
 import time
-from ctypes import wintypes
 
 import audio
 import encoders
@@ -60,10 +59,13 @@ class POINT(ctypes.Structure):
 
 
 class CURSORINFO(ctypes.Structure):
+    # 只用基础 ctypes 类型：ctypes.wintypes 是独立子模块，PyInstaller 分析不到
+    # （tools/*.py 是 --add-data 带进来的数据文件，不做依赖分析），打包版会
+    # 在 import 阶段就 ImportError，录制直接失败。
     _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("hCursor", wintypes.HANDLE),
+        ("cbSize", ctypes.c_uint32),        # DWORD
+        ("flags", ctypes.c_uint32),         # DWORD
+        ("hCursor", ctypes.c_void_p),       # HANDLE
         ("ptScreenPos", POINT),
     ]
 
@@ -430,6 +432,14 @@ class AudioCapture:
 
 
 def main() -> int:
+    # stdout 被 jobs.py 用管道接走，默认块缓冲会把"编码器探测/首帧"这些进度
+    # 攒到进程退出才吐出来（界面上就是录制中一直没日志，失败时也看不出卡在哪）。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True, errors="replace")
+        except Exception:
+            pass
+
     ap = argparse.ArgumentParser(description="P0 录制器（Python 参考实现）")
     ap.add_argument("-o", "--out", default="recording.ssproj")
     ap.add_argument("-d", "--display", type=int, default=0)

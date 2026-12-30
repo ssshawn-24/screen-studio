@@ -87,16 +87,19 @@ def chain(vals: list[float], fps: int = FPS) -> str:
     return expr
 
 
-def viewport_rects(frames: list, start: int, n: int, src_w: int, src_h: int) -> list[tuple]:
+def viewport_rects(frames: list, start: int, n: int, src_w: int, src_h: int,
+                   fit_w: float, fit_h: float) -> list[tuple]:
     """取 n 帧的整数裁剪框 (x, y, w, h)，宽高取偶数（nv12 的色度对齐要求）。
 
-    钳制逻辑与 CPU 路径一致：先按 scale 得到 viewport 尺寸，再把中心钳进画面，
-    最后把整数化后的框往画面内收，保证不越界。
+    视口尺寸 = fit / scale（fit 来自取景比例，见 autozoom.fit_size），所以
+    viewport 的宽高比恒等于取景比例，与画布无关。钳制逻辑与 CPU 路径一致：
+    先按 scale 得到 viewport 尺寸，再把中心钳进画面，最后把整数化后的框往
+    画面内收，保证不越界。
     """
     out = []
     for k in range(n):
         _t, cx, cy, scale = frames[min(start + k, len(frames) - 1)]
-        vw, vh = src_w / scale, src_h / scale
+        vw, vh = fit_w / scale, fit_h / scale
         cx = min(max(cx, vw / 2.0), src_w - vw / 2.0)
         cy = min(max(cy, vh / 2.0), src_h - vh / 2.0)
         w = max(2, int(round(vw)) & ~1)
@@ -144,8 +147,9 @@ def build_graph(geo: dict, frames: list, track: list, start: int, n: int,
     src_w, src_h = geo["src_w"], geo["src_h"]
     cw, ch = geo["cw"], geo["ch"]
     tw, th, ox, oy = geo["content_w"], geo["content_h"], geo["ox"], geo["oy"]
+    fit_w, fit_h = geo["fit_w"], geo["fit_h"]
 
-    rects = viewport_rects(frames, start, n, src_w, src_h)
+    rects = viewport_rects(frames, start, n, src_w, src_h, fit_w, fit_h)
     cxv = [float(r[0]) for r in rects]
     cyv = [float(r[1]) for r in rects]
     cwv = [float(r[2]) for r in rects]

@@ -87,6 +87,10 @@ def run_pyinstaller() -> Path:
         # server.py / jobs.py 会 import 这些（editor -> autozoom -> numpy），
         # 但 tools 里的 PIL 是 runpy 时才用到的，必须显式声明。
         "--hidden-import", "numpy",
+        # tools/*.py 是 --add-data 的数据文件，PyInstaller 不做依赖分析，
+        # 它们用到的标准库子模块必须逐个点名，否则打包版到 import 就崩
+        # （ssr_capture.py 的 `from ctypes import wintypes` 就是这样漏掉的）。
+        "--hidden-import", "ctypes.wintypes",
         "--hidden-import", "PIL.Image",
         "--hidden-import", "PIL.ImageDraw",
         "--hidden-import", "PIL.ImageFilter",
