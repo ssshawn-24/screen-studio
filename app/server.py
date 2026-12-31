@@ -39,9 +39,11 @@ if str(RES / "tools") not in sys.path:
 
 import audio as audio_util  # noqa: E402
 import subtitles as subtitles_util  # noqa: E402
+from prompter import Prompter as _Prompter  # noqa: E402
 
 MGR = Manager()
 EDITOR = Editor()
+PROMPTER = _Prompter()
 
 # 桌面窗口控制钩子（由 desktop.py 注入）与全局热键录制参数
 _WIN_HOOKS: dict = {"minimize": None, "restore": None}
@@ -379,6 +381,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._get_subtitles()
         if p == "/api/subtitles/srt":
             return self._export_srt()
+        if p == "/api/prompter":
+            return self._send_json(PROMPTER.status())
         return self._404()
 
     # -- 编辑（P3）-------------------------------------------------------
@@ -495,6 +499,21 @@ class Handler(BaseHTTPRequestHandler):
                     mic_device=body.get("micDevice") or None,
                 )
                 return self._send_json({"ok": True, "task": t.snapshot()})
+            if p == "/api/prompter/start":
+                return self._send_json(PROMPTER.start(
+                    body.get("text") or "",
+                    speed=float(body.get("speed") or 1.0),
+                    font_size=int(body.get("fontSize") or 34),
+                    alpha=float(body.get("alpha") or 0.88),
+                    height_pct=float(body.get("heightPct") or 0.24),
+                    at_bottom=bool(body.get("atBottom")),
+                ))
+            if p == "/api/prompter/stop":
+                return self._send_json(PROMPTER.stop())
+            if p == "/api/prompter/pause":
+                return self._send_json(PROMPTER.pause(bool(body.get("paused", True))))
+            if p == "/api/prompter/speed":
+                return self._send_json(PROMPTER.set_speed(float(body.get("speed") or 1.0)))
             if p == "/api/subtitles":
                 return self._set_subtitles(body)
             if p == "/api/subtitles/srt":
