@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "style": {
+    "fontSize": 46,
+    "color": "#ffffff",
+    "outline": 3,
+    "outlineColor": "#000000",
+    "position": "bottom",
+    "marginV": 64,
+    "lineSpacing": 1.22,
+    "maxWidthPct": 0.86
+  },
+  "cues": [
+    {
+      "start": 0.8,
+      "end": 2.6,
+      "text": "这是一条测试字幕，用来验证中英混排自动换行是否正常工作"
+    },
+    {
+      "start": 3.0,
+      "end": 5.5,
+      "text": "Second cue with English words wrapping properly"
+    },
+    {
+      "start": 6.0,
+      "end": 9.0,
+      "text": "多行字幕\n第二行在这里"
+    }
+  ]
+}

@@ -38,6 +38,7 @@ if str(RES / "tools") not in sys.path:
     sys.path.insert(0, str(RES / "tools"))
 
 import audio as audio_util  # noqa: E402
+import subtitles as subtitles_util  # noqa: E402
 
 MGR = Manager()
 EDITOR = Editor()
@@ -374,6 +375,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(_audio_devices())
         if p == "/api/project":
             return self._get_project()
+        if p == "/api/subtitles":
+            return self._get_subtitles()
+        if p == "/api/subtitles/srt":
+            return self._export_srt()
         return self._404()
 
     # -- 编辑（P3）-------------------------------------------------------
@@ -387,6 +392,69 @@ class Handler(BaseHTTPRequestHandler):
         with doc.lock:
             state = doc.state(with_frames=True)
         return self._send_json(state)
+
+    # -- 字幕 -------------------------------------------------------------
+
+    @staticmethod
+    def _sub_path(proj: Path) -> Path:
+        return proj / "subtitles.json"
+
+    def _get_subtitles(self) -> None:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        proj = _proj_dir((q.get("proj") or [""])[0])
+        if proj is None:
+            return self._send_json({"error": "项目不存在"}, 404)
+        doc = subtitles_util.load(self._sub_path(proj))
+        return self._send_json({"proj": str(proj), "subtitles": doc})
+
+    def _set_subtitles(self, body: dict) -> None:
+        # 注意：body 必须由 do_POST 传入。这里再调 _read_json() 会二次读 rfile，
+        # 而 Content-Length 已被读完 -> read() 一直阻塞到客户端超时。
+        if MGR.busy():
+            return self._send_json({"error": "任务运行中，稍后再编辑"}, 409)
+        proj = _proj_dir(body.get("proj") or "")
+        if proj is None:
+            return self._send_json({"error": "项目不存在"}, 404)
+        doc = subtitles_util.normalize(body.get("doc") or {})
+        subtitles_util.save(self._sub_path(proj), doc)
+        return self._send_json({"ok": True, "subtitles": doc})
+
+    def _import_srt(self, body: dict) -> None:
+        if MGR.busy():
+            return self._send_json({"error": "任务运行中，稍后再编辑"}, 409)
+        proj = _proj_dir(body.get("proj") or "")
+        if proj is None:
+            return self._send_json({"error": "项目不存在"}, 404)
+        text = body.get("text") or ""
+        cues = subtitles_util.parse_srt(text)
+        if not cues:
+            return self._send_json({"error": "没有解析到任何字幕条目"}, 400)
+        cur = subtitles_util.load(self._sub_path(proj))
+        mode = body.get("mode") or "replace"
+        if mode == "append":
+            cur["cues"] = cur["cues"] + cues
+        else:
+            cur["cues"] = cues
+        doc = subtitles_util.normalize(cur)
+        subtitles_util.save(self._sub_path(proj), doc)
+        return self._send_json({"ok": True, "imported": len(cues),
+                                "total": len(doc["cues"]), "subtitles": doc})
+
+    def _export_srt(self) -> None:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        proj = _proj_dir((q.get("proj") or [""])[0])
+        if proj is None:
+            return self._send_json({"error": "项目不存在"}, 404)
+        doc = subtitles_util.load(self._sub_path(proj))
+        text = subtitles_util.to_srt(doc["cues"])
+        data = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Disposition",
+                         f'attachment; filename="{proj.name.rsplit(".", 1)[0]}.srt"')
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _edit(self, proj: Path, fn) -> None:
         """编辑请求统一入口：渲染/录制期间禁止改文件，避免与子进程抢同一份 json。"""
@@ -427,6 +495,10 @@ class Handler(BaseHTTPRequestHandler):
                     mic_device=body.get("micDevice") or None,
                 )
                 return self._send_json({"ok": True, "task": t.snapshot()})
+            if p == "/api/subtitles":
+                return self._set_subtitles(body)
+            if p == "/api/subtitles/srt":
+                return self._import_srt(body)
             if p == "/api/record/stop":
                 MGR.stop_record()
                 return self._send_json({"ok": True})

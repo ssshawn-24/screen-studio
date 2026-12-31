@@ -48,6 +48,7 @@ import audio
 import autozoom
 import cursorfx
 import encoders
+import subtitles
 
 FPS = 60
 CURSOR_BASE = 44          # 光标的源图基准高度（px），输出时随 scale 等比放大
@@ -432,6 +433,9 @@ def main() -> int:
     ap.add_argument("--jobs", type=int, default=1,
                     help="分段并行进程数：每段独立解码/合成/编码后拼接")
     ap.add_argument("--no-cursor", action="store_true", help="不重绘光标，用于 A/B 对比")
+    ap.add_argument("--no-subtitles", action="store_true", help="不烧字幕")
+    ap.add_argument("--subtitles", default=None,
+                    help="字幕文件路径，默认 <proj>/subtitles.json")
     ap.add_argument("--no-audio", action="store_true", help="忽略音轨，只出画面")
     ap.add_argument("--legacy", action="store_true", help="旧合成路径，A/B 对比用")
     ap.add_argument("--threads", type=int, default=0,
@@ -704,6 +708,31 @@ def main() -> int:
             dx, dy = dx * s, dy * s
         return dx, dy
 
+    # --- 字幕：画在内容区图层上（随圆角裁剪），预览与导出同一份代码 ---
+    _sub_doc = None
+    _sub_cache: dict[tuple[int, int], "subtitles.Renderer"] = {}
+    _sub_lock = threading.Lock()
+    if not a.no_subtitles:
+        _sp = a.subtitles or os.path.join(a.proj, "subtitles.json")
+        if os.path.exists(_sp):
+            _sub_doc = subtitles.load(_sp)
+            if _sub_doc["cues"]:
+                print(f"字幕: {len(_sub_doc['cues'])} 条（{os.path.basename(_sp)}）")
+            else:
+                _sub_doc = None
+
+    def _sub_for(fcw: int, fch: int):
+        """按内容区尺寸缓存 Renderer（aspect 逐帧变化时会有多份）。"""
+        if _sub_doc is None:
+            return None
+        key = (fcw, fch)
+        with _sub_lock:
+            r = _sub_cache.get(key)
+            if r is None:
+                r = subtitles.Renderer(_sub_doc, fcw, fch)
+                _sub_cache[key] = r
+            return r
+
     def work_fast(i, buf):
         src = Image.fromarray(np.frombuffer(buf, np.uint8).reshape(src_h, src_w, 3), "RGB")
         zf = frames[min(i, len(frames) - 1)]
@@ -716,6 +745,10 @@ def main() -> int:
         pulses = cursorfx.click_pulse(clicks, i / FPS) if clicks else ()
         content, _box = render_content(src, zf, fcw, fch, cur, pulses,
                                        (fit_w, fit_h), cursor_base=cursor_base)
+        _sr = _sub_for(fcw, fch)
+        if _sr is not None:
+            # 字幕画在动态模糊之前：文字本身不该被抹开
+            _sr.draw(content, i / FPS)
         if mb_on:
             content = get_mb(fcw, fch).apply(np.asarray(content), *mb_step(i, fcw))
         return compose_fast(get_ctx(fcw, fch, fox, foy), content).tobytes()
