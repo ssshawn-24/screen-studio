@@ -193,6 +193,15 @@
   }
   #liveCursorLayer { display: none; position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: hidden; }
   #liveCanvas.on #liveCursorLayer { display: block; }
+  /* 字幕预览层：放进 #liveClip 里，overflow:hidden + 圆角会像导出那样把它裁掉 */
+  #liveSubs {
+    display: none; position: absolute; left: 0; right: 0; bottom: 6%;
+    padding: 0; text-align: center; z-index: 3; pointer-events: none;
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    line-height: 1.22; white-space: pre-wrap; word-break: break-word;
+    text-shadow: 0 0 3px #000, 0 0 3px #000, 0 1px 2px #000, 0 -1px 2px #000;
+  }
+  #liveSubs.on { display: block; }
   video {
     max-width: 100%; max-height: 100%; background: #000; border-radius: 8px; display: block;
     box-shadow: 0 12px 36px rgba(0,0,0,.55);
@@ -298,7 +307,7 @@
     display: flex; flex-direction: column; min-height: 0;
   }
   .tabs {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 3px;
+    display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px;
     padding: 8px 10px; border-bottom: 1px solid var(--line); background: rgba(0,0,0,.12);
   }
   .tab {
@@ -389,6 +398,33 @@
   .info-box b { color: var(--fg); font-weight: 600; }
   .hint { color: var(--dim); font-size: 11px; }
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* 字幕条目列表 */
+  .sub-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; max-height: 260px; overflow-y: auto; }
+  .sub-list:empty::after { content: "还没有字幕条目"; color: var(--dim); font-size: 11px; padding: 6px 2px; }
+  .sub-cue { background: rgba(0, 0, 0, .22); border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 7px; }
+  .sub-cue .sc-head { display: flex; align-items: center; gap: 4px; margin-bottom: 5px; }
+  .sub-cue .sc-no { font-size: 10px; color: var(--dim); width: 16px; text-align: right; flex-shrink: 0; }
+  .sub-cue input.sc-t {
+    width: 56px; flex-shrink: 0; background: var(--input); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 4px; padding: 3px 4px;
+    font-size: 10.5px; outline: none; user-select: text;
+  }
+  .sub-cue input.sc-t:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(91, 140, 255, .18); }
+  .sub-cue .sc-arrow { color: var(--dim); font-size: 10px; }
+  .sub-cue .sc-del {
+    margin-left: auto; padding: 2px 6px; font-size: 11px; line-height: 1;
+    background: transparent; border-color: transparent; color: var(--dim);
+  }
+  .sub-cue .sc-del:hover:not(:disabled) { background: rgba(255, 77, 90, .18); color: #ff8d96; }
+  .sub-cue textarea.sc-text {
+    width: 100%; resize: vertical; min-height: 30px; max-height: 120px;
+    background: var(--input); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 4px; padding: 4px 6px; font: inherit; font-size: 12px; line-height: 1.4;
+    outline: none; user-select: text;
+  }
+  .sub-cue textarea.sc-text:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(91, 140, 255, .18); }
+  #promText { user-select: text; }
   kbd {
     font: 10.5px var(--mono); padding: 1px 5px; border-radius: 4px;
     background: rgba(255,255,255,.08); border: 1px solid var(--line-hi); color: var(--fg);
@@ -528,6 +564,7 @@
         <polygon points="4.3,0 4.3,96 20.9,71 31.7,100 42.5,90 32.4,62 51.8,62"
                  fill="#141416" stroke="#ffffff" stroke-width="5.5" stroke-linejoin="round"/>
       </svg></div>
+      <div id="liveSubs"></div>
     </div></div>
     <div id="overlay"><div id="focus" class="off">
       <i data-h="nw"></i><i data-h="ne"></i><i data-h="sw"></i><i data-h="se"></i>
@@ -592,6 +629,7 @@
     <button class="tab" data-tab="camera">镜头</button>
     <button class="tab" data-tab="audio">音频</button>
     <button class="tab" data-tab="record">录制</button>
+    <button class="tab" data-tab="subs">字幕</button>
   </div>
 
   <div class="side-body">
@@ -783,6 +821,80 @@
         </div>
       </div>
     </div>
+
+    <!-- TAB 5: 字幕 -->
+    <div class="pane" data-pane="subs">
+      <div class="card">
+        <div class="card-title"><span>字幕条目</span><span class="hint mono" id="subCount">0 条</span></div>
+        <div class="row two">
+          <button id="subAdd">＋ 用播放头时间添加</button>
+          <button id="subImport">导入 SRT</button>
+        </div>
+        <div class="row two">
+          <button id="subExport">导出 SRT</button>
+          <button id="subClear">清空</button>
+        </div>
+        <div id="subList" class="sub-list"></div>
+        <div class="hint" style="margin-top:6px">
+          时间单位秒；点时间框会把播放头跳过去。改动即时保存并刷新预览。
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>字幕样式</span><span class="hint">预览与导出共用</span></div>
+        <div class="row">
+          <label><span>字号</span><span id="subFsVal" class="mono">46</span></label>
+          <input id="subFontSize" type="range" min="18" max="96" step="2" value="46">
+        </div>
+        <div class="row two">
+          <div><label>文字颜色</label><input id="subColor" type="color" value="#ffffff"></div>
+          <div><label>位置</label>
+            <select id="subPos">
+              <option value="bottom">底部</option>
+              <option value="center">居中</option>
+              <option value="top">顶部</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <label><span>底部边距</span><span id="subMvVal" class="mono">64</span></label>
+          <input id="subMarginV" type="range" min="0" max="240" step="4" value="64">
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>提词器</span><span class="hint" id="promState">未启动</span></div>
+        <div class="row">
+          <label>台词（一行一句，会显示在屏幕顶部条带）</label>
+          <textarea id="promText" rows="6"
+            style="width:100%;background:#15181f;color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px;font-size:12px;resize:vertical"
+            placeholder="把要念的稿子贴进来…"></textarea>
+        </div>
+        <div class="row two">
+          <div><label><span>速度</span><span id="promSpeedVal" class="mono">1.0×</span></label>
+            <input id="promSpeed" type="range" min="0.2" max="5" step="0.1" value="1"></div>
+          <div><label><span>字号</span><span id="promFsVal" class="mono">34</span></label>
+            <input id="promFontSize" type="range" min="16" max="72" step="2" value="34"></div>
+        </div>
+        <div class="row two">
+          <div><label><span>条带高度</span><span id="promHVal" class="mono">24%</span></label>
+            <input id="promHeight" type="range" min="10" max="50" step="2" value="24"></div>
+          <div><label class="switch-row" style="margin-top:18px">
+            <span>放在屏幕底部</span><input id="promBottom" type="checkbox"></label></div>
+        </div>
+        <div class="row two">
+          <button id="promStart" class="primary">启动提词器</button>
+          <button id="promStop">停止</button>
+        </div>
+        <div class="row two">
+          <button id="promPause">暂停 / 继续</button>
+          <button id="promFromSubs">用当前字幕当台词</button>
+        </div>
+        <div class="hint" id="promHint" style="margin-top:6px">
+          提词窗口会被标记为「不可被屏幕捕获」，录制时不会出现在画面里。
+        </div>
+      </div>
+    </div>
   </div>
 </aside>
 
@@ -967,6 +1079,8 @@ function resetLiveStyles() {
   player.style.width = "";
   player.style.height = "";
   player.style.transform = "";
+  const subEl = $("liveSubs");
+  if (subEl) subEl.classList.remove("on");
 }
 
 function clearSelection() {
@@ -980,6 +1094,9 @@ function clearSelection() {
   projName = null;
   proj = null;
   doc = null;
+  subDoc = null;
+  renderSubList();
+  fillSubStyle();
   mode = "live";
   selSeg = -1;
   cur = 0;
@@ -1080,6 +1197,7 @@ async function loadDoc() {
     const j = await r.json();
     if (!r.ok) { toast("打开项目失败: " + (j.error || r.status), true); return; }
     applyDoc(j, true);
+    await loadSubtitles();
   } catch (e) { toast("打开项目失败: " + e, true); }
 }
 
@@ -1508,7 +1626,400 @@ function paintLive(t) {
   player.style.transform = `translate3d(${(-vx * kx).toFixed(2)}px, ${(-vy * ky).toFixed(2)}px, 0)`;
 
   paintCursorOn(t, liveCursorSvg, liveRingPool, vx, vy, vw, vh, clW, clH);
+  paintSubsOn(t, clW, clH);
 }
+
+// ---- 字幕：预览 ----
+let subDoc = null;                 // { style, cues }
+
+function subCuesAt(t) {
+  if (!subDoc || !subDoc.cues || !subDoc.cues.length) return null;
+  const act = subDoc.cues.filter(c => c.start <= t && t < c.end);
+  return act.length ? act.map(c => c.text).join("\n") : null;
+}
+
+function paintSubsOn(t, clW, clH) {
+  const el = $("liveSubs");
+  if (!el) return;
+  const txt = subCuesAt(t);
+  if (!txt) { el.classList.remove("on"); return; }
+  const st = (subDoc && subDoc.style) || {};
+  // 与导出同一套缩放基准：字号/边距都按「内容区高度 / 1080」缩放
+  const k = Math.max(0.05, clH / 1080);
+  el.textContent = txt;
+  el.style.fontSize = Math.max(5, (Number(st.fontSize) || 46) * k).toFixed(1) + "px";
+  el.style.color = st.color || "#ffffff";
+  const maxW = Number(st.maxWidthPct) || 0.86;
+  const side = Math.max(0, clW * (1 - Math.min(1, maxW)) / 2);
+  el.style.paddingLeft = side.toFixed(1) + "px";
+  el.style.paddingRight = side.toFixed(1) + "px";
+  const mv = (Number(st.marginV) || 64) * k;
+  const pos = st.position || "bottom";
+  if (pos === "top") {
+    el.style.top = mv.toFixed(1) + "px"; el.style.bottom = "auto"; el.style.transform = "none";
+  } else if (pos === "center") {
+    el.style.top = "50%"; el.style.bottom = "auto"; el.style.transform = "translateY(-50%)";
+  } else {
+    el.style.bottom = mv.toFixed(1) + "px"; el.style.top = "auto"; el.style.transform = "none";
+  }
+  el.classList.add("on");
+}
+
+async function loadSubtitles() {
+  const el = $("liveSubs");
+  if (el) el.classList.remove("on");
+  subDoc = null;
+  fillSubStyle();
+  renderSubList();
+  if (!proj) return;
+  try {
+    const r = await fetch(`/api/subtitles?proj=${encodeURIComponent(proj)}`);
+    if (r.ok) {
+      const j = await r.json();
+      subDoc = j.subtitles || null;
+    }
+  } catch (e) { subDoc = null; }
+  fillSubStyle();
+  renderSubList();
+  paint();
+}
+
+// ---- 字幕：条目列表与样式 ----
+function defaultSubDoc() {
+  return {
+    version: 1,
+    style: {
+      fontSize: 46, color: "#ffffff", outline: 3, outlineColor: "#000000",
+      position: "bottom", marginV: 64, lineSpacing: 1.22, maxWidthPct: 0.86,
+    },
+    cues: [],
+  };
+}
+
+function ensureSubDoc() {
+  if (!subDoc) subDoc = defaultSubDoc();
+  if (!subDoc.cues) subDoc.cues = [];
+  if (!subDoc.style) subDoc.style = defaultSubDoc().style;
+  return subDoc;
+}
+
+function fillSubStyle() {
+  const st = ((subDoc && subDoc.style) || defaultSubDoc().style);
+  $("subFontSize").value = st.fontSize;
+  $("subFsVal").textContent = String(st.fontSize);
+  $("subColor").value = st.color || "#ffffff";
+  $("subPos").value = st.position || "bottom";
+  $("subMarginV").value = st.marginV;
+  $("subMvVal").textContent = String(st.marginV);
+}
+
+let subSaveTimer = null, subSaveBusy = false, subSaveDirty = false;
+
+function queueSubSave() {
+  if (!proj || !subDoc) return;
+  subSaveDirty = true;
+  clearTimeout(subSaveTimer);
+  subSaveTimer = setTimeout(flushSubSave, 400);
+}
+
+async function flushSubSave() {
+  clearTimeout(subSaveTimer);
+  subSaveTimer = null;
+  if (!proj || !subDoc) return;
+  if (subSaveBusy) { subSaveTimer = setTimeout(flushSubSave, 150); return; }
+  subSaveBusy = true;
+  subSaveDirty = false;
+  await post("/api/subtitles", { proj, doc: subDoc });
+  subSaveBusy = false;
+  if (subSaveDirty) queueSubSave();
+}
+
+function growSubText(el) {
+  el.style.height = "auto";
+  el.style.height = Math.min(120, Math.max(30, el.scrollHeight)) + "px";
+}
+
+function renderSubList() {
+  const box = $("subList");
+  const cues = (subDoc && subDoc.cues) || [];
+  $("subCount").textContent = cues.length + " 条";
+  box.innerHTML = "";
+  cues.forEach((c, i) => {
+    const row = document.createElement("div");
+    row.className = "sub-cue";
+
+    const head = document.createElement("div");
+    head.className = "sc-head";
+
+    const no = document.createElement("span");
+    no.className = "sc-no mono";
+    no.textContent = String(i + 1);
+
+    const inS = document.createElement("input");
+    const inE = document.createElement("input");
+    const syncTimes = () => {
+      inS.value = (+c.start || 0).toFixed(2);
+      inE.value = (+c.end || 0).toFixed(2);
+    };
+    const bindTime = (el, key, title) => {
+      el.type = "number";
+      el.step = "0.05";
+      el.min = "0";
+      el.className = "sc-t mono";
+      el.title = title;
+      el.addEventListener("focus", () => {
+        const v = parseFloat(el.value);
+        if (isFinite(v) && doc) { player.pause(); seek(v); }
+      });
+      el.addEventListener("input", () => {
+        const v = parseFloat(el.value);
+        if (!isFinite(v)) return;
+        c[key] = Math.max(0, +v.toFixed(3));
+        paint();
+        queueSubSave();
+      });
+      el.addEventListener("change", () => {
+        let v = parseFloat(el.value);
+        if (!isFinite(v)) v = +c[key] || 0;
+        c[key] = Math.max(0, +v.toFixed(3));
+        // 保持 start < end，否则保存时会被后端当成坏数据丢掉
+        if (c.end <= c.start) {
+          if (key === "start") c.start = Math.max(0, +(c.end - 0.1).toFixed(3));
+          else c.end = +(c.start + 0.1).toFixed(3);
+        }
+        syncTimes();
+        paint();
+        queueSubSave();
+      });
+    };
+    bindTime(inS, "start", "开始（秒）· 点击跳到该时间");
+    bindTime(inE, "end", "结束（秒）· 点击跳到该时间");
+    syncTimes();
+
+    const arrow = document.createElement("span");
+    arrow.className = "sc-arrow";
+    arrow.textContent = "→";
+
+    const del = document.createElement("button");
+    del.className = "sc-del";
+    del.textContent = "✕";
+    del.title = "删除此条";
+    del.addEventListener("click", () => {
+      const k = (subDoc && subDoc.cues) ? subDoc.cues.indexOf(c) : -1;
+      if (k < 0) return;
+      subDoc.cues.splice(k, 1);
+      renderSubList();
+      paint();
+      queueSubSave();
+    });
+
+    const ta = document.createElement("textarea");
+    ta.className = "sc-text";
+    ta.rows = 2;
+    ta.placeholder = "字幕内容（可多行）";
+    ta.value = c.text || "";
+    ta.addEventListener("input", () => {
+      c.text = ta.value;
+      growSubText(ta);
+      paint();
+      queueSubSave();
+    });
+
+    head.append(no, inS, arrow, inE, del);
+    row.append(head, ta);
+    box.appendChild(row);
+    requestAnimationFrame(() => growSubText(ta));
+  });
+}
+
+$("subAdd").onclick = () => {
+  if (!proj) { toast("请先在左侧选择一个录制项目", true); return; }
+  ensureSubDoc();
+  const s = +(cur || 0).toFixed(3);
+  const cue = { start: s, end: +(s + 2).toFixed(3), text: "新字幕" };
+  subDoc.cues.push(cue);
+  renderSubList();
+  paint();
+  queueSubSave();
+  const rows = $("subList").querySelectorAll(".sub-cue");
+  const idx = subDoc.cues.indexOf(cue);
+  const ta = rows[idx] && rows[idx].querySelector("textarea");
+  if (ta) { ta.focus(); ta.select(); }
+};
+
+$("subClear").onclick = () => {
+  if (!proj) { toast("请先在左侧选择一个录制项目", true); return; }
+  const n = ((subDoc && subDoc.cues) || []).length;
+  if (!n) { toast("当前没有字幕条目"); return; }
+  if (!confirm(`确定清空全部 ${n} 条字幕吗？`)) return;
+  ensureSubDoc();
+  subDoc.cues = [];
+  renderSubList();
+  paint();
+  queueSubSave();
+  toast("已清空字幕");
+};
+
+let srtPicker = null;
+$("subImport").onclick = () => {
+  if (!proj) { toast("请先在左侧选择一个录制项目", true); return; }
+  if (!srtPicker) {
+    srtPicker = document.createElement("input");
+    srtPicker.type = "file";
+    srtPicker.accept = ".srt,.txt,text/plain";
+    srtPicker.style.display = "none";
+    document.body.appendChild(srtPicker);
+    srtPicker.addEventListener("change", importSrtFile);
+  }
+  srtPicker.value = "";
+  srtPicker.click();
+};
+
+async function importSrtFile() {
+  const file = srtPicker && srtPicker.files && srtPicker.files[0];
+  if (!file || !proj) return;
+  let text = "";
+  try { text = await file.text(); } catch (e) { toast("读取文件失败: " + e, true); return; }
+  const n = ((subDoc && subDoc.cues) || []).length;
+  let mode = "replace";
+  if (n) {
+    mode = confirm(`当前已有 ${n} 条字幕：\n点「确定」替换现有字幕\n点「取消」追加到现有字幕之后`) ? "replace" : "append";
+  }
+  const r = await post("/api/subtitles/srt", { proj, text, mode });
+  if (!r || !r.ok) return;
+  subDoc = r.subtitles || defaultSubDoc();
+  fillSubStyle();
+  renderSubList();
+  paint();
+  toast(`已${mode === "append" ? "追加" : "导入"} ${r.imported} 条字幕（共 ${r.total} 条）`);
+}
+
+$("subExport").onclick = () => {
+  if (!proj) { toast("请先在左侧选择一个录制项目", true); return; }
+  const a = document.createElement("a");
+  a.href = `/api/subtitles/srt?proj=${encodeURIComponent(proj)}`;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+};
+
+function applySubStyle() {
+  const fs = +$("subFontSize").value;
+  const mv = +$("subMarginV").value;
+  $("subFsVal").textContent = String(fs);
+  $("subMvVal").textContent = String(mv);
+  if (!proj) return;
+  ensureSubDoc();
+  const st = subDoc.style;
+  st.fontSize = fs;
+  st.color = $("subColor").value;
+  st.position = $("subPos").value;
+  st.marginV = mv;
+  paint();
+  queueSubSave();
+}
+["subFontSize", "subColor", "subPos", "subMarginV"].forEach(id => {
+  $(id).addEventListener("input", applySubStyle);
+  $(id).addEventListener("change", applySubStyle);
+});
+
+// ---- 提词器 ----
+let promStatus = { running: false, paused: false, speed: 1, excluded: false, note: "" };
+
+function paintPromState() {
+  const running = !!promStatus.running;
+  const el = $("promState");
+  if (!running) { el.textContent = "未启动"; el.style.color = ""; }
+  else if (promStatus.paused) { el.textContent = "已暂停"; el.style.color = "#fcd34d"; }
+  else if (promStatus.excluded) { el.textContent = "运行中 · 录制不可见"; el.style.color = "#6ee7b7"; }
+  else { el.textContent = "运行中 · 未排除捕获"; el.style.color = "#fcd34d"; }
+  $("promStart").disabled = running;
+  $("promStop").disabled = !running;
+  $("promPause").disabled = !running;
+  $("promPause").textContent = promStatus.paused ? "继续滚动" : "暂停滚动";
+  const hint = $("promHint");
+  if (running && !promStatus.excluded) {
+    hint.textContent = "当前系统未能把提词窗口排除出捕获（" + (promStatus.note || "需要 Win10 2004 及以上") + "），它会出现在录屏画面里。";
+    hint.style.color = "#fcd34d";
+  } else {
+    hint.textContent = "提词窗口会被标记为「不可被屏幕捕获」，录制时不会出现在画面里。";
+    hint.style.color = "";
+  }
+}
+
+function syncPromFromResp(r) {
+  if (!r) return;
+  const patch = {};
+  for (const k of ["running", "paused", "speed", "excluded", "note"]) {
+    if (k in r) patch[k] = r[k];
+  }
+  promStatus = { ...promStatus, ...patch };
+  paintPromState();
+}
+
+async function refreshPrompter() {
+  try {
+    const r = await fetch("/api/prompter");
+    if (!r.ok) return;
+    promStatus = { ...promStatus, ...(await r.json()) };
+    paintPromState();
+  } catch (e) {}
+}
+
+$("promStart").onclick = async () => {
+  const text = $("promText").value.trim();
+  if (!text) { toast("请先在「台词」里填入要念的内容", true); $("promText").focus(); return; }
+  const r = await post("/api/prompter/start", {
+    text,
+    speed: +$("promSpeed").value,
+    fontSize: +$("promFontSize").value,
+    heightPct: +$("promHeight").value / 100,
+    atBottom: $("promBottom").checked,
+  });
+  if (!r) return;
+  syncPromFromResp(r);
+  if (r.ok === false) { toast("提词器启动失败：" + (r.error || "未知错误"), true); return; }
+  if (r.excluded) toast("提词器已启动：" + (r.note || "已排除屏幕捕获"));
+  else toast("提词器已启动，但系统未支持排除捕获：" + (r.note || "需要 Win10 2004+"), true);
+};
+
+$("promStop").onclick = async () => {
+  const r = await post("/api/prompter/stop", {});
+  if (!r) return;
+  syncPromFromResp(r);
+  toast("提词器已停止");
+};
+
+$("promPause").onclick = async () => {
+  const r = await post("/api/prompter/pause", { paused: !promStatus.paused });
+  if (!r) return;
+  syncPromFromResp(r);
+};
+
+$("promSpeed").addEventListener("input", () => {
+  $("promSpeedVal").textContent = (+$("promSpeed").value).toFixed(1) + "×";
+});
+$("promSpeed").addEventListener("change", async () => {
+  const speed = +$("promSpeed").value;
+  if (promStatus.running) toast("速度已记录，重启提词器后生效（当前窗口速度已固定）");
+  const r = await post("/api/prompter/speed", { speed });
+  syncPromFromResp(r);
+});
+$("promFontSize").addEventListener("input", () => {
+  $("promFsVal").textContent = String(+$("promFontSize").value);
+});
+$("promHeight").addEventListener("input", () => {
+  $("promHVal").textContent = (+$("promHeight").value) + "%";
+});
+$("promFromSubs").onclick = () => {
+  const cues = (subDoc && subDoc.cues) || [];
+  const text = cues.map(c => (c.text || "").trim()).filter(Boolean).join("\n");
+  if (!text) { toast("当前项目还没有字幕：先在上方添加或导入 SRT", true); return; }
+  $("promText").value = text;
+  toast(`已把 ${cues.length} 条字幕填入台词（${text.length} 字）`);
+};
+paintPromState();
 
 function paint() {
   if (!doc) return;
@@ -2070,6 +2581,7 @@ async function reloadAfterTask(t) {
   toast(t.error || ("完成：" + t.label), !!t.error);
 }
 
+let pollN = 0;
 async function poll() {
   try {
     const r = await fetch("/api/status");
@@ -2077,6 +2589,7 @@ async function poll() {
     renderList();
     if (!projName && S.projects.length) select(S.projects[0]);
     renderStatus();
+    if (pollN++ % 3 === 0) refreshPrompter();
   } catch (e) {
     $("badge").className = "badge err";
     $("badge").textContent = "后端断开";
